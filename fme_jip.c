@@ -1071,10 +1071,14 @@ static void screen_size(float *w, float *h) {           // the game's own displa
 #define FNV_REAL_HEIGHT 0x00706e20u
 static float real_size(uint32_t fn) {
     fx->call(fn, 0, NULL);
+#ifdef MACBETH_HOST
+    return (float)fme_x87_pop(rt_cpu());
+#else
     CPU *cpu = rt_cpu();
     double v = cpu->st[cpu->top & 7];
     cpu->top = (cpu->top + 1) & 7;
     return (float)v;
+#endif
 }
 static int c_getcursorpos(const FMECall *c, double *r) {
     ARGS(1);
@@ -2194,10 +2198,14 @@ static int c_fatan2(const FMECall *c, double *r) {
 #define VT_ONE_VALUE 0x010462c0u          // BGSEntryPointFunctionDataOneValue: +4 the value
 uint32_t fme_equipped_object(uint32_t ref, int slot);   // fme_nvse_refs.c
 static double fpop(const FMECall *c) {
+#ifdef MACBETH_HOST
+    return fme_x87_pop(c->cpu ? c->cpu : rt_cpu());
+#else
     CPU *cpu = c->cpu ? c->cpu : rt_cpu();
     double v = cpu->st[cpu->top & 7];
     cpu->top = (cpu->top + 1) & 7;
     return v;
+#endif
 }
 static int is_actor(uint32_t f) {
     return f >= 0x10000 && (rds8(f + 4) == 59 || rds8(f + 4) == 60);
