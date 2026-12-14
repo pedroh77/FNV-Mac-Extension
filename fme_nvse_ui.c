@@ -46,8 +46,17 @@ static double num(const FMEArg *a) {
         if (k_ && !fx->extract_args(c, a, k_)) return 1;                                                               \
     }
 
-// A tile by path: "Menu/child/child" (/ or \ between names). A name may carry ":n" for the n-th child of that name
-// (from 0), and "*" stands for any child. Children: a list at tile +4 of {next, previous, tile}; a tile's name at +0x20.
+// A tile by path: "Menu/child/child" (/ or \ between names). A name may carry ":n" for the n-th child of that name,
+// and "*" stands for any child. Children: a list at tile +4 of {next, previous, tile}; a tile's name at +0x20.
+//
+// Two things make the walk necessary rather than a plain Tile::GetChildByName call:
+//   * Tile::AddChild (0x00a0c9f0) PREPENDS to children.first (+0x04), so XML declaration order is children.last
+//     (+0x08) walked back through node->prev (+0x04). "*:N" and "Name:N" both count in declaration order, which is
+//     the order the menu's own scripts and NVSE's path lookup see.
+//   * The wildcard "*:N" is 1-based in NVSE ("*:1" = the first child, "*:0" also the first), while a named
+//     "Name:N" is 0-based ("MCM:0" = the first MCM, "MCM:1" = the second). MCM 1.5 uses both forms.
+// Tile::GetChildByName is a pre-order search over children.first that also recurses into each child, so it is the
+// right answer exactly when the name is unique in that subtree - the fast path below, kept for those names.
 static uint32_t child_of(uint32_t tile, const char *part) {
     char name[128];
     snprintf(name, sizeof name, "%s", part);
@@ -55,7 +64,8 @@ static uint32_t child_of(uint32_t tile, const char *part) {
     char *colon = strchr(name, ':');
     if (colon) {
         *colon = 0;
-        idx = atoi(colon + 1);
+        if (colon[1]) idx = atoi(colon + 1);
+        if (idx < 0) idx = 0;
     }
     if (!colon && strcmp(name, "*")) {
         uint32_t g = gstrdup(name), t = fx->call_this(FNV_TILE_CHILD, tile, 1, &g);
@@ -63,9 +73,21 @@ static uint32_t child_of(uint32_t tile, const char *part) {
         return t;
     }
     int any = !strcmp(name, "*");
-    for (uint32_t node = rds32(tile + 4); node; node = rds32(node)) {
-        uint32_t t = rds32(node + 8), nm = t ? rds32(t + 0x20) : 0;
-        if (t && (any || (nm && !strcasecmp((const char *)gp(nm), name))) && idx-- == 0) return t;
+    int want = (any && idx > 0) ? (idx - 1) : idx;
+    uint32_t node = rds32(tile + 8);
+    int use_prev = 1;
+    if (!node) {   // no "last" recorded: fall back to first (+0x04) walked through next (+0x00)
+        node = rds32(tile + 4);
+        use_prev = 0;
+    }
+    for (uint32_t guard = 0; node && guard < 65536u; guard++) {
+        uint32_t t = rds32(node + 8);
+        uint32_t next = rds32(node + (use_prev ? 4u : 0u));
+        uint32_t nm = t ? rds32(t + 0x20) : 0;
+        if (t && (any || (nm && !strcasecmp((const char *)gp(nm), name)))) {
+            if (want-- == 0) return t;
+        }
+        node = next;
     }
     return 0;
 }
@@ -76,6 +98,24 @@ uint32_t fme_ui_tile(const char *path) {
     for (char *save = NULL, *p = strtok_r(buf, "/\\", &save); p && tile; p = strtok_r(NULL, "/\\", &save))
         tile = child_of(tile, p);
     return tile;
+}
+// "Menu/child/.../childcount": a virtual trait, not a value in the tile's value list. Tile::childCount sits at +0x0c
+// (the same +0x0c the fnv_decomp's Tile layout has), and script_ext.c answers it the same way when Tile::GetValue
+// finds nothing for the trait. MCM 1.5 calls GetUIFloat "StartMenu/.../childcount" directly, so the fallback is load
+// bearing. Returns 1 when the final segment is "childcount" and its parent tile exists (out gets the count).
+static int ui_childcount(const char *path, double *out) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", path);
+    char *last = strrchr(buf, '/'), *bs = strrchr(buf, '\\');
+    if (bs > last) last = bs;
+    if (!last || !last[1]) return 0;
+    const char *trait = last + 1;
+    if (strcasecmp(trait, "childcount")) return 0;
+    *last = 0;
+    uint32_t tile = fme_ui_tile(buf);
+    if (!tile) return 0;
+    *out = (double)rds32(tile + 0x0c);
+    return 1;
 }
 // "Menu/child/.../trait" -> the tile value (created when make is set)
 static uint32_t ui_value(const char *path, int make) {
@@ -101,6 +141,9 @@ const char *fme_ui_string(const char *path) {   // a tile value's text ("" when 
     uint32_t v = ui_value(path, 0), p = v ? rds32(v + 0xc) : 0;
     return p ? (const char *)gp(p) : "";
 }
+// Tile::SetFloat (0x00a012d0) is Tile::GetOrCreateValue(trait) + AutoTileLock + Tile::Value::SetFloat(f, 1): the same
+// create-then-set this does in two steps, minus the tile lock (a single-threaded UI walk here). Tile::Value::SetFloat
+// alone on a value Tile::GetValue found would skip the create MCM 1.5 needs, so ui_value(path, 1) has to stay.
 static void set_float(uint32_t v, float f) {
     uint32_t a[2];
     memcpy(&a[0], &f, 4);
@@ -109,7 +152,8 @@ static void set_float(uint32_t v, float f) {
 }
 static int c_getuifloat(const FMECall *c, double *r) {
     A(1) uint32_t v = ui_value(a[0].s, 0);
-    *r = v ? rdsf(v + 8) : -999; /* -999: no such value, as scripts test for */
+    if (v) *r = rdsf(v + 8);
+    else if (!ui_childcount(a[0].s, r)) *r = -999; /* -999: no such value, as scripts test for */
     if (fx->is_console()) fx->console_print("GetUIFloat >> %g", *r);
     return 1;
 }
@@ -137,20 +181,25 @@ static int c_setuistring(const FMECall *c, double *r) {
 int fme_ui_get_float(const char *path, double *out) {
     if (!fx) fx = fme_api();
     uint32_t v = ui_value(path, 0);
-    if (!v) return 0;
-    *out = rdsf(v + 8);
-    return 1;
+    if (v) {
+        *out = rdsf(v + 8);
+        return 1;
+    }
+    return ui_childcount(path, out);
 }
+// Put: GetOrCreateValue on a tile that exists and a trait name that is valid, as the Windows Tile::SetFloat /
+// Tile::SetString do (MCM 1.5 writes traits its own menu XML never declared and reads them back, so creating them is
+// what makes the menu work). 0 when the tile or the trait name is not there, the same as before.
 int fme_ui_put_float(const char *path, float f) {
     if (!fx) fx = fme_api();
-    uint32_t v = ui_value(path, 0);
+    uint32_t v = ui_value(path, 1);
     if (!v) return 0;
     set_float(v, f);
     return 1;
 }
 int fme_ui_put_string(const char *path, const char *t) {
     if (!fx) fx = fme_api();
-    uint32_t v = ui_value(path, 0);
+    uint32_t v = ui_value(path, 1);
     if (!v) return 0;
     set_string(v, t);
     return 1;
@@ -202,6 +251,7 @@ static int c_getuifloatinherited(const FMECall *c, double *r) {
     if (!pos && !color) {
         uint32_t v = ui_value(a[0].s, 0);
         if (v) *r = rdsf(v + 8);
+        else ui_childcount(a[0].s, r);   // ".../childcount" answers as it does for GetUIFloat
     } else {
         uint32_t tile = menu;
         float sum = 0;

@@ -114,16 +114,27 @@ static uint32_t lremove_at(uint32_t l, int i) {
     lsync(l);
     return item;
 }
+// ListAddForm formList form [index] [checkForDup] (0x1442, nvse_cmds.inc): the index defaults to -1 (append) and
+// checkForDup to 1. NVSE does not add a form a list already holds - it answers -1 and leaves the list alone - so a
+// mod that adds twice by accident keeps the count MCM/JAM's lists expect. The optional checkForDup=0 asks for the
+// duplicate anyway; script_ext.c's cmd_list_add_form checks unconditionally, which the default now matches.
 static int c_list_add(const FMECall *c, double *r) {
-    A(3) uint32_t l = flst(a[0].u);
+    A(4) uint32_t l = flst(a[0].u);
     *r = -1;
-    if (l && a[1].u) *r = ladd(l, a[1].u, a[2].type != FME_PARAM_ABSENT ? (int)num(&a[2]) : -1);
+    if (!l || !a[1].u) return 1;
+    int check_dup = !(a[3].type != FME_PARAM_ABSENT && (int)num(&a[3]) == 0);
+    if (check_dup && lindex(l, a[1].u) >= 0) return 1;
+    *r = ladd(l, a[1].u, a[2].type != FME_PARAM_ABSENT ? (int)num(&a[2]) : -1);
     return 1;
 }
+// ListAddReference formList [index] [checkForDup] (0x1443, nvse_cmds.inc): the same, on the calling reference.
 static int c_list_addref(const FMECall *c, double *r) {
-    A(2) uint32_t l = flst(a[0].u);
+    A(3) uint32_t l = flst(a[0].u);
     *r = -1;
-    if (l && c->this_obj) *r = ladd(l, c->this_obj, a[1].type != FME_PARAM_ABSENT ? (int)num(&a[1]) : -1);
+    if (!l || !c->this_obj) return 1;
+    int check_dup = !(a[2].type != FME_PARAM_ABSENT && (int)num(&a[2]) == 0);
+    if (check_dup && lindex(l, c->this_obj) >= 0) return 1;
+    *r = ladd(l, c->this_obj, a[1].type != FME_PARAM_ABSENT ? (int)num(&a[1]) : -1);
     return 1;
 }
 static int c_list_remove_nth(const FMECall *c, double *r) {

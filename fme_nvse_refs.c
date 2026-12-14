@@ -258,6 +258,7 @@ int fme_all_items(uint32_t ref, uint32_t *out, int max, int type, int no_nonplay
     if (!ic) return 0;
     uint32_t zero = 0;
     int total = (int32_t)fx->call_this(FNV_INV_COUNT, ic, 1, &zero), n = 0;
+    if (total > 0) total--;   // GetCount() returns count + 1; the last slot is not an item
     for (uint32_t i = 0; (int)i < total && n < max; i++) {
         uint32_t e = fx->call_this(FNV_INV_BYINDEX, ic, 1, &i), f = e ? rds32(e + 8) : 0;
         if (!f) continue;
@@ -289,7 +290,8 @@ static int c_numitems(const FMECall *c, double *r) {
     (void)r;
     uint32_t ic = inv(c->this_obj);
     uint32_t f = 0;
-    *r = ic ? (int32_t)fx->call_this(FNV_INV_COUNT, ic, 1, &f) : 0;
+    int32_t n = ic ? (int32_t)fx->call_this(FNV_INV_COUNT, ic, 1, &f) : 0;
+    *r = n > 0 ? n - 1 : 0;
     echo_num("GetNumItems", *r);
     return 1;
 }
@@ -430,6 +432,7 @@ int fme_inv_refs_for_item(uint32_t owner, uint32_t item, uint32_t *out, int max)
     if (!ic || !item) return 0;
     uint32_t zero = 0;
     int total = (int32_t)fx->call_this(FNV_INV_COUNT, ic, 1, &zero), have = 0, n = 0;
+    if (total > 0) total--;   // GetCount() returns count + 1; the last slot is not an item
     for (uint32_t i = 0; (int)i < total; i++) {
         uint32_t e = fx->call_this(FNV_INV_BYINDEX, ic, 1, &i);
         if (e && rds32(e + 8) == item) {

@@ -1587,42 +1587,61 @@ static int c_invrefsforitem(const FMECall *c, double *r) {
 // The Mod Configuration Menu's plugin (MCM.dll): GetMCMFloat / SetMCMFloat / SetMCMString element index trait [value].
 // Which UI value an (element, index) pair names was read off MCM's own log on Windows (mcm.log names the path of a value
 // it can't find; reference run 22): 0 the MCM root, 1 MCM_Options (index 0) or its Option<index>, 2 MCM_Scale,
-// 3 MCM_List / Item<index>, 4 MCM_Trigger, 5 MCM_ModList / Mod<index>, 9 MCM_Info, anything else the root.
-// A value that doesn't exist is not created.
+// 3 MCM_List / Item<index>, 4 MCM_Trigger, 5 MCM_ModList / Mod<index>, 9 MCM_Info, 15 MCM_Input, 17 MCM_Images;
+// MCM's mod list entries are Mod1..Mod23 with the sub-menu entries SubMenu1..SubMenu10 for items 24..33.
+// The path builders and return values here mirror upstream/recomp/host/script_ext.c's build_mcm_path + handlers (the
+// shim MCM 1.5 was first made to work against): an element number outside that table names no value at all, and a
+// value that doesn't exist is created only when the tile exists and the trait name is valid (fme_ui_put_*).
 int fme_format(char *out, size_t n, const char *fmt, const FMEArg *args, int nargs);
 int fme_ui_get_float(const char *path, double *out);
 int fme_ui_put_float(const char *path, float f);
 int fme_ui_put_string(const char *path, const char *t);
-static void mcm_path(char *out, size_t n, uint32_t el, uint32_t idx, const char *trait) {
-    static const char *list[] = {NULL, "MCM_Options/Option", NULL, "MCM_List/Item", NULL, "MCM_ModList/Mod"};
-    // which part of MCM's menu an element number names, as MCM.dll's own log gives the paths on Windows (elements 0
-    // to 20 asked for a value that isn't there): the rest are the root
-    static const char *one[18] = {[1] = "MCM_Options", [2] = "MCM_Scale", [3] = "MCM_List",   [4] = "MCM_Trigger",
-                                  [5] = "MCM_ModList", [9] = "MCM_Info",  [15] = "MCM_Input", [17] = "MCM_Images"};
-    while (trait && *trait == '/')
-        trait++;
-    if (el == 5 && idx >= 24)   // the mod list's entries are Mod1..Mod23; from 24 on its sub-menu entries, from 1
-        snprintf(out, n, "StartMenu/MCM/MCM_ModList/SubMenu%u/%s", idx - 23, trait ? trait : "");
-    else if (el < 6 && list[el] && idx)
-        snprintf(out, n, "StartMenu/MCM/%s%u/%s", list[el], idx, trait ? trait : "");
-    else if (el < 18 && one[el])
-        snprintf(out, n, "StartMenu/MCM/%s/%s", one[el], trait ? trait : "");
-    else
-        snprintf(out, n, "StartMenu/MCM/%s", trait ? trait : "");
+// 0 when the (element, index) pair names no value (unknown element, or an empty trait): nothing is read or written.
+// The element and index are signed, as the legacy shim's int32_t parameters are.
+static int mcm_path(char *out, size_t n, uint32_t el, uint32_t idx, const char *trait) {
+    const char *t = trait ? trait : "";
+    int32_t menu = (int32_t)el, item = (int32_t)idx;
+    while (*t == '/')
+        t++;
+    if (!*t) return 0;
+    switch (menu) {
+    case 0: snprintf(out, n, "StartMenu/MCM/%s", t); return 1;
+    case 1:
+        if (item > 0) snprintf(out, n, "StartMenu/MCM/MCM_Options/Option%d/%s", (int)item, t);
+        else snprintf(out, n, "StartMenu/MCM/MCM_Options/%s", t);
+        return 1;
+    case 2: snprintf(out, n, "StartMenu/MCM/MCM_Scale/%s", t); return 1;
+    case 3:
+        if (item > 0) snprintf(out, n, "StartMenu/MCM/MCM_List/Item%d/%s", (int)item, t);
+        else snprintf(out, n, "StartMenu/MCM/MCM_List/%s", t);
+        return 1;
+    case 4: snprintf(out, n, "StartMenu/MCM/MCM_Trigger/%s", t); return 1;
+    case 5:
+        if (item >= 24 && item <= 33)
+            snprintf(out, n, "StartMenu/MCM/MCM_ModList/SubMenu%d/%s", (int)(item - 23), t);
+        else if (item >= 1 && item <= 23)
+            snprintf(out, n, "StartMenu/MCM/MCM_ModList/Mod%d/%s", (int)item, t);
+        else
+            snprintf(out, n, "StartMenu/MCM/MCM_ModList/%s", t);
+        return 1;
+    case 9: snprintf(out, n, "StartMenu/MCM/MCM_Info/%s", t); return 1;
+    case 15: snprintf(out, n, "StartMenu/MCM/MCM_Input/%s", t); return 1;
+    case 17: snprintf(out, n, "StartMenu/MCM/MCM_Images/%s", t); return 1;
+    default: return 0;
+    }
 }
 static int c_getmcmfloat(const FMECall *c, double *r) {
     ARGS(3);
     char p[400];
-    mcm_path(p, sizeof p, a[0].u, a[1].u, a[2].s);
     double v = 0;
-    if (fme_ui_get_float(p, &v)) *r = v;
+    if (mcm_path(p, sizeof p, a[0].u, a[1].u, a[2].s) && fme_ui_get_float(p, &v)) *r = v;
     return 1;
 }
+// 1 when the value was written, 0 when the menu tile or the trait name is not there, as on Windows.
 static int c_setmcmfloat(const FMECall *c, double *r) {
     ARGS(4);
     char p[400];
-    mcm_path(p, sizeof p, a[0].u, a[1].u, a[2].s);
-    fme_ui_put_float(p, HAS(3) ? (float)a[3].f : 0);
+    if (mcm_path(p, sizeof p, a[0].u, a[1].u, a[2].s) && fme_ui_put_float(p, HAS(3) ? (float)a[3].f : 0)) *r = 1;
     return 1;
 }
 static int c_setmcmstring(const FMECall *c, double *r) {
@@ -1631,23 +1650,27 @@ static int c_setmcmstring(const FMECall *c, double *r) {
     while (given < 22 && HAS(given))
         given++;   // the command table here holds 22 parameters: 18 of the 20 format arguments
     char p[400], text[2048];
-    mcm_path(p, sizeof p, a[0].u, a[1].u, a[2].s);
     fme_format(text, sizeof text, a[3].s, a + 4, given - 4);
-    fme_ui_put_string(p, text);
+    if (mcm_path(p, sizeof p, a[0].u, a[1].u, a[2].s) && fme_ui_put_string(p, text)) *r = 1;
     return 1;
 }
 // MCM's commands over ranges and for its mod list, as the Windows game showed:
-// SetMCMFloatMass / SetMCMStringMass element first last trait value: SetMCMFloat / SetMCMString for first..last.
-// SetMCMModList n enable modIndex modIndex2 form: Mod<n>'s _enable, _modIndex, (_modIndex2: from the menu's XML, not seen)
-// and its text, the form's name. GetMCMListWidth 1 n: the width of Mod<n>'s text; 2 n: of SubTitle<n> (the 2 case is
-// read off MCM's own script, not confirmed); anything else 0.
+// SetMCMFloatMass / SetMCMStringMass element first last trait value: SetMCMFloat / SetMCMString for first..last
+// (at most 256 entries per call), 1 when any of them was written.
+// SetMCMModList n enable modIndex modIndex2 form: Mod<n>'s _enable, _modIndex, _modIndex2 and its text, the form's name
+// (SubMenu<n-23> for n 24..33); only n 1..33 does anything, and a form of 0 leaves the text alone.
+// GetMCMListWidth 1 n: the width of Mod<n>'s text; 2 n: of SubMenu<n>'s text; anything else 0.
 static int c_setmcmfloatmass(const FMECall *c, double *r) {
     ARGS(5);
     char p[400];
-    for (uint32_t i = a[1].u; i <= a[2].u && i < a[1].u + 1000; i++) {
-        mcm_path(p, sizeof p, a[0].u, i, a[3].s);
-        fme_ui_put_float(p, HAS(4) ? (float)a[4].f : 0);
+    int32_t first = (int32_t)a[1].u, last = (int32_t)a[2].u;
+    int applied = 0;
+    if (last >= first && last - first <= 256) {
+        for (int32_t i = first; i <= last; i++)
+            if (mcm_path(p, sizeof p, a[0].u, (uint32_t)i, a[3].s))
+                applied |= fme_ui_put_float(p, HAS(4) ? (float)a[4].f : 0);
     }
+    if (applied) *r = 1;
     return 1;
 }
 static int c_setmcmstringmass(const FMECall *c, double *r) {
@@ -1657,39 +1680,72 @@ static int c_setmcmstringmass(const FMECall *c, double *r) {
         given++;
     char p[400], text[2048];
     fme_format(text, sizeof text, a[4].s, a + 5, given - 5);
-    for (uint32_t i = a[1].u; i <= a[2].u && i < a[1].u + 1000; i++) {
-        mcm_path(p, sizeof p, a[0].u, i, a[3].s);
-        fme_ui_put_string(p, text);
+    int32_t first = (int32_t)a[1].u, last = (int32_t)a[2].u;
+    int applied = 0;
+    if (last >= first && last - first <= 256) {
+        for (int32_t i = first; i <= last; i++)
+            if (mcm_path(p, sizeof p, a[0].u, (uint32_t)i, a[3].s))
+                applied |= fme_ui_put_string(p, text);
     }
+    if (applied) *r = 1;
     return 1;
 }
 static int c_setmcmmodlist(const FMECall *c, double *r) {
     ARGS(5);
-    char p[400];
+    char prefix[80], title[128], p[192];
     uint32_t n = a[0].u;
-    mcm_path(p, sizeof p, 5, n, "_enable");
-    fme_ui_put_float(p, (float)a[1].u);
-    mcm_path(p, sizeof p, 5, n, "_modIndex");
-    fme_ui_put_float(p, (float)a[2].u);
-    mcm_path(p, sizeof p, 5, n, "_modIndex2");
-    fme_ui_put_float(p, (float)a[3].u);
-    mcm_path(p, sizeof p, 5, n, "text/string");
-    fme_ui_put_string(p, HAS(4) && a[4].u ? fme_form_name(a[4].u) : "");
+    // modIndex, modIndex2 and the item are optional in the table ("01018181bd", as script_ext.c's
+    // p_mcm_mod_list has them: slot int, enable int, then three optional parameters), so a script may
+    // give just the slot and the enable flag. Read them through HAS() so an absent one is 0, not garbage.
+    int32_t enable = (int32_t)a[1].u;
+    int32_t mod_idx = HAS(2) ? (int32_t)a[2].u : 0;
+    int32_t mod_idx2 = HAS(3) ? (int32_t)a[3].u : 0;
+    if (!((n >= 1 && n <= 23) || (n >= 24 && n <= 33))) return 1;
+    if (n <= 23) {
+        snprintf(prefix, sizeof prefix, "StartMenu/MCM/MCM_ModList/Mod%u/", n);
+        snprintf(title, sizeof title, "StartMenu/MCM/MCM_ModTitle/Title%u/string", n);
+    } else {
+        snprintf(prefix, sizeof prefix, "StartMenu/MCM/MCM_ModList/SubMenu%u/", n - 23);
+        snprintf(title, sizeof title, "StartMenu/MCM/MCM_ModTitle/SubTitle%u/string", n - 23);
+    }
+    snprintf(p, sizeof p, "%s_enable", prefix);
+    fme_ui_put_float(p, (float)enable);
+    snprintf(p, sizeof p, "%s_modIndex", prefix);
+    fme_ui_put_float(p, (float)mod_idx);
+    snprintf(p, sizeof p, "%s_modIndex2", prefix);
+    fme_ui_put_float(p, (float)mod_idx2);
+    if (HAS(4) && a[4].u) {   // no form: the entry's text is left as it is, not blanked
+        const char *name = fme_form_name(a[4].u);
+        if (!name) name = "";
+        snprintf(p, sizeof p, "%stext/string", prefix);
+        fme_ui_put_string(p, name);
+        fme_ui_put_string(title, name);
+        if (getenv("FME_TRACE_MCM")) {   // FME_TRACE_MCM=1: what MCM 1.5's list build asked for, per write
+            static uint32_t said;
+            if (said++ < 64u)
+                fx->log("SetMCMModList slot=%u enable=%d modIndex=%d modIndex2=%d form=%08X name=%s", n, enable, mod_idx,
+                        mod_idx2, a[4].u, name);
+        }
+    } else if (getenv("FME_TRACE_MCM")) {   // the flags-only form of the call, which MCM 1.5 uses to disable
+        static uint32_t said;
+        if (said++ < 64u)
+            fx->log("SetMCMModList slot=%u enable=%d modIndex=%d modIndex2=%d form=0 (no item)", n, enable, mod_idx,
+                    mod_idx2);
+    }
     return 1;
 }
 static int c_getmcmlistwidth(const FMECall *c, double *r) {
     ARGS(2);
-    char p[400];
+    char p[128];
     double v = 0;
-    if (a[0].u == 1)
-        mcm_path(p, sizeof p, 5, a[1].u, "text/width");
-    else if (a[0].u == 2)   // a sub-menu entry's text (from MCM.dll's log on Windows)
-        snprintf(p, sizeof p, "StartMenu/MCM/MCM_ModList/SubMenu%u/text/width", a[1].u);
-    else
-        return 1;
-    if (a[1].u && fme_ui_get_float(p, &v)) *r = v;
+    if (a[1].u == 0) return 1;
+    if (a[0].u == 1) snprintf(p, sizeof p, "StartMenu/MCM/MCM_ModList/Mod%u/text/width", a[1].u);
+    else if (a[0].u == 2) snprintf(p, sizeof p, "StartMenu/MCM/MCM_ModList/SubMenu%u/text/width", a[1].u);
+    else return 1;
+    if (fme_ui_get_float(p, &v)) *r = v;
     return 1;
 }
+
 // MessageExAlt seconds "icon|[$sound|]text" args... (JIP, as documented): a corner message shown for that long, with an
 // icon (a texture path) and optionally a sound (a Sound's editor id after $). "#0".."#6" stand for default icons whose
 // paths the documentation lists in a table not at hand: shown without an icon for now.
@@ -3245,7 +3301,7 @@ static const struct {
      "0101010000"
      "8282828282828282828282828282828282",
      c_setmcmstringmass},
-    {"SetMCMModList", 0, "0101010183", c_setmcmmodlist},
+    {"SetMCMModList", 0, "01018181bd", c_setmcmmodlist},
     {"GetMCMListWidth", 0, "0101", c_getmcmlistwidth},
     {"GetHardcoreTracking", 0, "", c_gethctracking},
     {"GetAutoMove", 0, "", c_getautomove},
