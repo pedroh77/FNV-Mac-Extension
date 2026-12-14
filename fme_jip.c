@@ -30,6 +30,7 @@ int rt_dinput_key_down(int dik);
 uint32_t fme_str_new(const char *s, uint8_t mod);
 int fme_command_entry(uint16_t op, uint32_t *params, uint32_t *exec);
 static const FMEInterface *fx;
+#define FORM_TYPE(f) rds8((f) + 4)
 #define FORM_ID(f) rds32((f) + 0xc)
 static uint8_t mod_of(const FMECall *c) {
     return c->script ? (uint8_t)(FORM_ID(c->script) >> 24) : 0xff;
@@ -3017,6 +3018,326 @@ static int c_ysigettagtrait(const FMECall *c, double *r) {
     return 1;
 }
 
+// ---- Project Nevada (pn_nvse.dll) -----------------------------------------------------------------
+// A guest pointer a command is about to follow: never the null page and never outside the low end of the 4 GiB guest
+// window (the image and the game heap both live well inside these bounds). Every read of the game's own structures
+// goes through it, so a stale or malformed pointer answers 0 instead of taking the process down.
+static int ptr_ok(uint32_t p) {
+    return p > 0x10000 && p < 0xFF000000;
+}
+// The mod's scripts (Project Nevada Core and Rebalance) use eight commands of the plugin it ships. Layouts are the
+// game's own: BGSProjectile 0x84 is its BGSExplosion (TESBoundObject 0x30 on; TESFullName 0x30, TESModel 0x3c,
+// BGSPreloadable 0x54, BGSDestructibleObjectForm 0x58, then flags 0x60). BGSExplosion 0x30 on: TESFullName 0x30,
+// TESModel 0x3c, TESEnchantableForm 0x54, BGSPreloadable 0x64, TESImageSpaceModifiableForm 0x68, placed object
+// 0x70, then force 0x74, damage 0x78, radius 0x7c (xNVSE's GameForms.h and CommonLibNV's BGSExplosionData agree).
+enum { FT_PROJ = 0x33, FT_EXPL = 0x51 };
+// the form a command works on: its argument, else the calling reference (Project Nevada's own readers take the base
+// object as the first parameter, so the reference forms are unwrapped to theirs). A pointer that is not one is 0.
+static uint32_t pn_form(const FMEArg *arg, const FMECall *c) {
+    uint32_t f = arg && arg->type != FME_PARAM_ABSENT ? arg->u : 0;
+    if (!f) f = c->this_obj;
+    if (!ptr_ok(f)) return 0;
+    if (FORM_TYPE(f) >= 58 && FORM_TYPE(f) <= 64) f = rds32(f + 0x20);   // a reference: its base form
+    return ptr_ok(f) ? f : 0;
+}
+static float pn_num(const FMEArg *a) {
+    return a->type == FME_PARAM_FLOAT ? a->f : (float)(int32_t)a->u;
+}
+static int c_pn_proj_explosion(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t p = pn_form(&a[0], c);
+    if (p && FORM_TYPE(p) == FT_PROJ) ret_fid(r, rds32(p + 0x84));
+    return 1;
+}
+static int c_pn_explosion_force(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t e = pn_form(&a[0], c);
+    if (e && FORM_TYPE(e) == FT_EXPL) *r = rdsf(e + 0x74);
+    return 1;
+}
+static int c_pn_explosion_damage(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t e = pn_form(&a[0], c);
+    if (e && FORM_TYPE(e) == FT_EXPL) *r = rdsf(e + 0x78);
+    return 1;
+}
+static int c_pn_set_explosion_force(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t e = pn_form(&a[1], c);
+    if (e && FORM_TYPE(e) == FT_EXPL) wrsf(e + 0x74, pn_num(&a[0]));
+    return 1;
+}
+static int c_pn_set_explosion_damage(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t e = pn_form(&a[1], c);
+    if (e && FORM_TYPE(e) == FT_EXPL) wrsf(e + 0x78, pn_num(&a[0]));
+    return 1;
+}
+// PN_ListClear list: ListClear under Project Nevada's opcode (fme_nvse_input.c empties the list)
+int fme_nvse_list_clear(const FMECall *c, double *r);
+static int c_pn_listclear(const FMECall *c, double *r) {
+    return fme_nvse_list_clear(c, r);
+}
+// Get/SetConditionDamagePenalty (Project Nevada Rebalance; jip_fn_miscellaneous.h and patches_game.h read): the factor
+// the game's damage formula takes off a weapon's damage as its condition falls below 40%. The plugin patches the
+// formula itself; here the value is kept for the two commands (nothing reads it back into the game's own damage code
+// yet), which is what a mod reading it after setting it sees.
+static float pn_cond_dmg_penalty = 0.67f;   // Project Nevada's own default
+static int c_pn_get_cond_dmg(const FMECall *c, double *r) {
+    (void)c;
+    *r = pn_cond_dmg_penalty;
+    return 1;
+}
+static int c_pn_set_cond_dmg(const FMECall *c, double *r) {
+    ARGS(1);
+    pn_cond_dmg_penalty = a[0].type == FME_PARAM_FLOAT ? a[0].f : (float)(int32_t)a[0].u;
+    *r = pn_cond_dmg_penalty;
+    return 1;
+}
+
+// ---- Just Assorted Mods: the JIP LN NVSE and JohnnyGuitar NVSE commands it calls ------------------
+// SetIdleAnimPath idle "path": TESIdleForm 0x18 is its TESModelAnim (a TESModel: BaseFormComponent +4, so the model's
+// BSString nifPath {char *data, uint16 length, uint16 capacity} sits at 0x18 + 4 = 0x1c). Written through the game's
+// own BSString::Set (0x4037f0, the same call fme_nvse_strings.c makes for form paths).
+#define FNV_BSSTRING_SET 0x004037f0u
+enum { FT_IDLE = 0x48 };
+static int c_setidleanimpath(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!ptr_ok(a[0].u) || FORM_TYPE(a[0].u) != FT_IDLE) return 1;
+    uint32_t g = gstrdup(a[1].s), z[2] = {g, 0};
+    fx->call_this(FNV_BSSTRING_SET, a[0].u + 0x1c, 2, z);
+    gfree(g);
+    *r = 1;
+    return 1;
+}
+// StopIdle on an actor: BaseProcess (actor +0x68) virtual 0xd8 is BaseProcess::StopIdle(actor) (xNVSE's GameProcess.h),
+// which clears the idle being played and the one queued. Anything without a process is left alone.
+static int c_stopidle(const FMECall *c, double *r) {
+    uint32_t actor = c->this_obj ? c->this_obj : rds32(FNV_PLAYER_PTR);
+    *r = 1;
+    uint32_t proc = actor_ref(actor) ? rds32(actor + 0x68) : 0;
+    uint32_t vt = ptr_ok(proc) ? rds32(proc) : 0;
+    if (ptr_ok(vt)) fx->call_this(rds32(vt + 0xd8), proc, 1, &actor);
+    return 1;
+}
+
+// ---- NiAVObject / NiNode walking: GetNifBlockTranslation, GetAnimSequenceFrequency, PlayAnimSequence ----
+// NiObjectNET: name (a NiFixedString's char *) +8, controller list +0xc. NiAVObject: parent +0x18, flags +0x30, local
+// NiTransform +0x34, world +0x68 (a NiTransform is a 0x24 rotation then its translation, so local translate 0x58 and
+// world translate 0x8c; JIP LN NVSE's netimmerse.h and CommonLibNV's NiAVObject.h agree). NiNode: children +0x9c, a
+// NiTArray {data +4, capacity +8, firstFree +0xa, numObjs +0xc}. Every read here is bounds-checked: a scene graph
+// belongs to the game and a command must never take it on faith.
+
+static uint32_t nif_root(uint32_t ref) {   // the reference's 3D: render state +0x64, its NiNode +0x14
+    uint32_t rs = ref ? rds32(ref + 0x64) : 0;
+    return ptr_ok(rs) ? rds32(rs + 0x14) : 0;
+}
+static int ni_name_is(uint32_t node, const char *name) {
+    uint32_t n = rds32(node + 8);
+    return n && ptr_ok(n) && name && name[0] && !strcasecmp((const char *)gp(n), name);
+}
+static uint32_t ni_children_data(uint32_t node, uint32_t *count) {   // a NiNode's children, 0 when it isn't one
+    uint32_t vt = rds32(node), data, cap, first, objs;
+    *count = 0;
+    if (!ptr_ok(vt)) return 0;
+    // virtual 3 (vtbl + 0xc) is NiObject::GetAsNiNode: the object itself, or 0 when it isn't a node
+    if (!ptr_ok(fx->call_this(rds32(vt + 0xc), node, 0, NULL))) return 0;
+    data = rds32(node + 0xa0);
+    cap = rds16(node + 0xa4);
+    first = rds16(node + 0xa6);
+    objs = rds16(node + 0xa8);
+    if (!ptr_ok(data) || !cap) return 0;
+    *count = first && first <= cap ? first : objs && objs <= cap ? objs : 0;
+    return *count ? data : 0;
+}
+// the block by name, depth first. depth and the child count are capped: a malformed graph can never run away
+static uint32_t nif_find_block(uint32_t node, const char *name, int depth) {
+    if (!ptr_ok(node) || depth > 24 || !name || !name[0]) return 0;
+    if (ni_name_is(node, name)) return node;
+    uint32_t count = 0, data = ni_children_data(node, &count);
+    if (!data) return 0;
+    if (count > 256) count = 256;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t child = rds32(data + 4u * i);
+        uint32_t hit = nif_find_block(child, name, depth + 1);
+        if (hit) return hit;
+    }
+    return 0;
+}
+// GetNifBlockTranslation blockName [pcNode] [getWorld]: the block's translation as a three-float array, 0 when the
+// reference has no 3D or no such block (JIP's own answers). pcNode 1 asks the player's first-person model, which
+// here is still the reference's own 3D.
+static int c_getnifblocktranslation(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t block = nif_find_block(nif_root(c->this_obj), a[0].s, 0);
+    if (!block) return 1;
+    uint32_t off = HAS(2) && a[2].u ? 0x8cu : 0x58u;   // the world translate, or the local one
+    float t[3] = {rdsf(block + off), rdsf(block + off + 4), rdsf(block + off + 8)};
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    *r = id;
+    for (int i = 0; i < 3; i++) {
+        Val v = {.type = V_NUM, .n = (double)t[i]};
+        fme_arr_push(id, &v);
+    }
+    return 1;
+}
+// The NiControllerManager on a node's controller chain (NiObjectNET +0xc; NiTimeController's m_spNext is +0x30 in
+// FNV's layout: flags 8, frequency 0xc, ... target 0x2c, next 0x30). A controller is a manager when its class says so:
+// virtual 2 (vtbl + 8) is NiObject::GetType, whose NiRTTI {const char *name, NiRTTI *parent} names the class and its
+// bases - "NiControllerManager" here, its 0x34 NiTArray of NiControllerSequence then at +0x34.
+static int ni_is_type(uint32_t obj, const char *cls) {
+    uint32_t vt = ptr_ok(obj) ? rds32(obj) : 0;
+    if (!ptr_ok(vt)) return 0;
+    uint32_t rtti = fx->call_this(rds32(vt + 8), obj, 0, NULL);
+    for (int i = 0; i < 24 && ptr_ok(rtti); i++) {   // the class and its bases, never a cycle that never ends
+        uint32_t nm = rds32(rtti);
+        if (nm && ptr_ok(nm) && !strcmp((const char *)gp(nm), cls)) return 1;
+        rtti = rds32(rtti + 4);
+    }
+    return 0;
+}
+static uint32_t ni_manager(uint32_t node) {
+    uint32_t ctl = ptr_ok(node) ? rds32(node + 0xc) : 0;
+    for (int i = 0; i < 32 && ptr_ok(ctl); i++) {
+        if (ni_is_type(ctl, "NiControllerManager")) return ctl;
+        ctl = rds32(ctl + 0x30);
+    }
+    return 0;
+}
+// a manager's sequences: its NiTArray at +0x34 (data +4, capacity +8, firstFree +0xa, numObjs +0xc), the count capped
+static uint32_t ni_sequences(uint32_t mgr, uint32_t *count) {
+    uint32_t data = mgr ? rds32(mgr + 0x38) : 0, cap = mgr ? rds16(mgr + 0x3c) : 0, first = mgr ? rds16(mgr + 0x3e) : 0;
+    *count = 0;
+    if (!ptr_ok(data) || !cap) return 0;
+    *count = first && first <= cap ? first : cap;
+    if (*count > 1024) *count = 1024;
+    return data;
+}
+// a sequence by name: each naming itself at +8 (a NiFixedString)
+static uint32_t ni_find_sequence(uint32_t mgr, const char *name) {
+    uint32_t count = 0, data = ni_sequences(mgr, &count);
+    if (!data || !name || !name[0]) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t seq = rds32(data + 4u * i);
+        if (!ptr_ok(seq)) continue;
+        uint32_t nm = rds32(seq + 8);
+        if (nm && ptr_ok(nm) && !strcasecmp((const char *)gp(nm), name)) return seq;
+    }
+    return 0;
+}
+// GetAnimSequenceFrequency sequence: the sequence's frequency (its m_fFrequency at +0x28). -1 when there is no such
+// sequence, which is what JAM tests for.
+static int c_getanimseqfrequency(const FMECall *c, double *r) {
+    ARGS(1);
+    *r = -1;
+    uint32_t seq = ni_find_sequence(ni_manager(nif_root(c->this_obj)), a[0].s);
+    if (seq) *r = rdsf(seq + 0x28);
+    return 1;
+}
+// PlayAnimSequence sequence [node]: the sequence found and started, with the other running sequences deactivated first
+// (as JIP does, leaving the special-idle sequences alone). NiControllerSequence::Play is not a virtual: the game's
+// 0xa34f20 takes the sequence, a blend flag and weight, two ease times, a transition flag and a priority, and returns
+// whether it started (JIP LN NVSE's netimmerse.cpp). What Play adds afterwards is done here too: the sequence's offset
+// (+0x48) set to -FLT_MAX, and its manager marked for an update (a flag byte at +8). 1 once started.
+static int c_playanimsequence(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t root = nif_root(c->this_obj), mgr, seq, count = 0, data;
+    if (HAS(1) && a[1].s[0]) {
+        uint32_t node = nif_find_block(root, a[1].s, 0);
+        if (node) root = node;
+    }
+    mgr = ni_manager(root);
+    seq = ni_find_sequence(mgr, a[0].s);
+    if (!seq) return 1;
+    data = ni_sequences(mgr, &count);
+    for (uint32_t i = 0; data && i < count; i++) {   // everything else stops, bar the idles
+        uint32_t other = rds32(data + 4u * i), nm = ptr_ok(other) ? rds32(other + 8) : 0;
+        if (!nm || !ptr_ok(nm) || !strncasecmp((const char *)gp(nm), "Idle", 4)) continue;
+        uint32_t da[2] = {0, 0};                                  // ease-out time, transition
+        fx->call_this(rds32(rds32(other) + 0x8c), other, 2, da);   // virtual 0x23: Deactivate
+    }
+    uint32_t pa[6] = {0x64, 1, fbits(1.0f), 0, 0, 0};   // priority, blend, weight, ease-in, ease-out, transition
+    if (!fx->call_this(0x00a34f20u, seq, 6, pa)) return 1;
+    wrs32(seq + 0x48, 0xFF7FFFFFu);   // -FLT_MAX, as Play leaves it
+    if (ptr_ok(mgr)) wrs8(mgr + 8, (uint8_t)(rds8(mgr + 8) | 8u));
+    *r = 1;
+    return 1;
+}
+
+// ---- JAM's menu commands ----
+// RefreshItemsList: the game's own list refresh, by the menu that is open (JIP calls 0x782a90 for the inventory, the
+// container menu's Refresh for that one and the barter menu's update). With none open there is nothing to refresh.
+#define FNV_INV_REFRESH 0x00782a90u   // the inventory menu's item list rebuilt (cdecl, no arguments)
+#define FNV_CNT_REFRESH 0x0075c280u   // ContainerMenu::Refresh(itemForm) (thiscall)
+#define FNV_BARTER_UPDATE 0x00730690u   // the barter menu's prices worked out again (cdecl, one argument)
+static int c_refreshitemslist(const FMECall *c, double *r) {
+    (void)c;
+    *r = 1;
+    if (rds32(0x011d9ea4u)) {   // InventoryMenu
+        fx->call(FNV_INV_REFRESH, 0, NULL);
+    } else if (rds32(0x011d93f8u)) {   // ContainerMenu
+        uint32_t zero = 0;
+        fx->call_this(FNV_CNT_REFRESH, rds32(0x011d93f8u), 1, &zero);
+    } else if (rds32(0x011d8fa4u)) {   // BarterMenu
+        uint32_t one = 1;
+        fx->call(FNV_BARTER_UPDATE, 1, &one);
+    }
+    return 1;
+}
+// GetSelectedItemRef: the item the open inventory, container or barter menu has selected. Each menu's selected
+// ContChangesEntry is the word after the menu's own pointer (0x11d9ea8, 0x11d93fc, 0x11d8fa8; JIP's GameUI.h), and an
+// entry's form is at +8. 0 when no such menu is open or nothing is selected.
+static int c_getselecteditemref(const FMECall *c, double *r) {
+    (void)c;
+    *r = 0;
+    static const uint32_t menu[] = {0x011d9ea4u, 0x011d93f8u, 0x011d8fa4u};
+    for (size_t i = 0; i < sizeof menu / sizeof menu[0]; i++) {
+        if (!rds32(menu[i])) continue;
+        uint32_t entry = rds32(menu[i] + 4);   // the menu's Selection()
+        uint32_t item = ptr_ok(entry) ? rds32(entry + 8) : 0;
+        if (ptr_ok(item)) {
+            ret_fid(r, item);
+            return 1;
+        }
+    }
+    return 1;
+}
+// ShowQuantityMenu script maxCount [defaultCount]: the game's quantity menu, with the script called through
+// fme_call_script once a count is chosen (the cancel button reports 0). The menu's own entry point is
+// QuantityMenu::ShowMenu (0x7aba00: maxCount, callback, defaultCount) and its menu pointer is 0x11da618.
+#define FNV_QTY_MENU 0x011da618u
+#define FNV_QTY_SHOW 0x007aba00u
+static uint32_t qmenu_script;   // the script the open menu reports to
+static void qmenu_callback(CPU *c) {   // the menu's callback: the chosen count, through the script as a user function
+    double count = (double)(int32_t)ARG(0);
+    uint32_t scr = qmenu_script;
+    qmenu_script = 0;
+    if (scr) fme_call_script(FORM_ID(scr), &count, 1, 0);
+}
+static int c_showquantitymenu(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t scr = a[0].u;
+    int max = (int)a[1].u, def = HAS(2) ? (int)a[2].u : max;
+    static uint32_t cb;
+    if (!ptr_ok(scr) || max <= 0 || rds32(FNV_QTY_MENU)) return 1;   // no script, no count, or a menu already open
+    if (def < 0 || def > max) def = max;
+    if (!cb) cb = rt_host_fn(qmenu_callback, "ShowQuantityMenu callback");
+    if (!cb) return 1;
+    qmenu_script = scr;
+    uint32_t q[3] = {(uint32_t)max, cb, (uint32_t)def};
+    if (fx->call(FNV_QTY_SHOW, 3, q)) *r = 1;
+    else qmenu_script = 0;   // the menu did not open: nothing will call back
+    return 1;
+}
+// HighlightBodyPartAlt bodyPart (JohnnyGuitar): highlights a body part of the calling reference in the HUD. The port
+// draws no body-part highlight of its own, so the command answers 1 (accepted) and does nothing else, which is what a
+// script checking the answer needs and never a crash.
+static int c_highlightbodypartalt(const FMECall *c, double *r) {
+    ARGS(1);
+    *r = 1;
+    return 1;
+}
+
 // fme_nvse_refs.c: JIP's item commands
 int fme_jip_equipitemalt(const FMECall *c, double *r);
 int fme_jip_unequipitemalt(const FMECall *c, double *r);
@@ -3382,6 +3703,25 @@ static const struct {
     {"IsButtonDisabled", 0, "01", c_none1},
     {"IsStickDisabled", 0, "01", c_none1},
     {"SetStickDisabled", 0, "0101", c_none2},
+    // Project Nevada (pn_nvse.dll), its parameters as its own plugin registers them
+    {"PN_GetProjectileExplosion", 1, "bd", c_pn_proj_explosion},
+    {"PN_GetExplosionDamage", 0, "bd", c_pn_explosion_damage},
+    {"PN_GetExplosionForce", 0, "bd", c_pn_explosion_force},
+    {"PN_SetExplosionDamage", 0, "02bd", c_pn_set_explosion_damage},
+    {"PN_SetExplosionForce", 0, "02bd", c_pn_set_explosion_force},
+    {"PN_ListClear", 0, "3d", c_pn_listclear},
+    {"PN_GetConditionDamagePenalty", 0, "", c_pn_get_cond_dmg},
+    {"PN_SetConditionDamagePenalty", 0, "02", c_pn_set_cond_dmg},
+    // Just Assorted Mods: the JIP LN NVSE and JohnnyGuitar NVSE commands it calls
+    {"SetIdleAnimPath", 0, "3d00", c_setidleanimpath},
+    {"StopIdle", 0, "", c_stopidle},
+    {"GetNifBlockTranslation", 3, "008181", c_getnifblocktranslation},
+    {"GetAnimSequenceFrequency", 0, "00", c_getanimseqfrequency},
+    {"PlayAnimSequence", 0, "0080", c_playanimsequence},
+    {"RefreshItemsList", 0, "", c_refreshitemslist},
+    {"GetSelectedItemRef", 1, "", c_getselecteditemref},
+    {"ShowQuantityMenu", 0, "3d0181", c_showquantitymenu},
+    {"HighlightBodyPartAlt", 0, "82", c_highlightbodypartalt},
 };
 static uint8_t ret_of[0x8000];
 int fme_knvse_ret_type(uint16_t op);   // fme_knvse.c

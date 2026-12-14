@@ -177,11 +177,24 @@ static int c_list_replace(const FMECall *c, double *r) {
     }
     return 1;
 }
-static int c_list_clear(const FMECall *c, double *r) {
-    A(1) uint32_t l = flst(a[0].u);
-    if (!l) return 1;
+static void list_clear(uint32_t l) {
+    if (!l) return;
     while (lcount(l))
         lremove_at(l, lcount(l) - 1);
+}
+static int c_list_clear(const FMECall *c, double *r) {
+    A(1) list_clear(flst(a[0].u));
+    return 1;
+}
+// the same code for an extender plugin's own ListClear (fme_jip.c's PN_ListClear), which is ListClear at another
+// opcode: the nodes of a BGSListForm are the game's, so both commands empty a list the same way. Read here, since the
+// A() macro above asks fme_nvse.c for an NVSE command's parameters and a plugin's opcode has none listed.
+int fme_nvse_list_clear(const FMECall *c, double *r) {
+    if (!fx) fx = fme_api();
+    FMEArg a[1] = {{0}};
+    *r = 0;
+    if (!fx->extract_args(c, a, 1)) return 1;
+    list_clear(flst(a[0].u));
     return 1;
 }
 static int c_isrefinlist(const FMECall *c, double *r) {
