@@ -1826,7 +1826,7 @@ GetWorldOffsetPosArray
 BaseCopyFaceGenFrom
 GetSpellUsageNumEx
 #TTW NVSE	3800
-SetPCYoung
+TTW_ShowGeneProjector
 @3806
 TTW_GetPlugins
 @3808

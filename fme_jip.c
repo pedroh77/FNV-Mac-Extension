@@ -3601,11 +3601,13 @@ static int c_getactorhasbaseflag(const FMECall *c, double *r) {
     *r = bd ? (double)((rds32(bd + 4) >> bit) & 1u) : 0;
     return 1;
 }
-// SetPCYoung flag (TTW NVSE): PlayerCharacter::SetIsYoung (0x969820)
-static int c_setpcyoung(const FMECall *c, double *r) {
-    ARGS(1);
-    uint32_t p = player(), flag = a[0].u != 0;
-    if (p) fx->call_this(0x00969820u, p, 1, &flag);
+// TTW_ShowGeneProjector (TTW NVSE, opcode 0x3800): opens RaceSexMenu in chargen mode (0x705870(1))
+static int c_ttw_showgeneprojector(const FMECall *c, double *r) {
+    (void)c;
+    if (player()) {
+        uint32_t mode = 1;
+        fx->call(0x00705870u, 1, &mode);
+    }
     *r = 1;
     return 1;
 }
@@ -4777,7 +4779,7 @@ static const struct {
     {"IsDLLLoaded", 0, "0081", c_isdllloaded},
     // Tale of Two Wastelands (Phase 2: ShowOff, TTW NVSE, JohnnyGuitar, core JIP LN)
     {"GetActorHasBaseFlag", 0, "0199", c_getactorhasbaseflag},
-    {"SetPCYoung", 0, "01", c_setpcyoung},
+    {"TTW_ShowGeneProjector", 0, "", c_ttw_showgeneprojector},
     {"TTW_GetPlugins", 3, "", c_ttw_getplugins},
     {"TTW_EnableRadioFix", 0, "01", c_ttw_enableradiofix},
     {"InitExtraMiscStat", 0, "00", c_initextramiscstat},
