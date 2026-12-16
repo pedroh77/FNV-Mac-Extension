@@ -34,6 +34,11 @@ int fme_aux_info(int i, uint32_t *owner, uint8_t *mod, const char **name, int *n
 int fme_aux_value(int i, int k, int *type, double *num, const char **text);
 void fme_aux_clear_saved(void);
 void fme_aux_put(uint32_t owner, uint8_t mod, const char *name, int type, double num, const char *text);
+int fme_xstat_count(void);
+const char *fme_xstat_name(int i);
+int32_t fme_xstat_val(int i);
+void fme_xstat_clear(void);
+void fme_xstat_set(const char *name, int32_t val);
 
 static void esc(FILE *f, const char *s) {
     for (; s && *s; s++) {
@@ -150,6 +155,13 @@ void fme_cosave_save(const char *name) {
                 fprintf(f, "V %s:%.17g\n", t == 2 ? "F" : "N", d);
         }
     }
+    for (int i = 0; i < fme_xstat_count(); i++) {
+        const char *sn = fme_xstat_name(i);
+        if (!sn || !*sn) continue;
+        fputs("C ", f);
+        esc(f, sn);
+        fprintf(f, " %d\n", (int)fme_xstat_val(i));
+    }
     fprintf(f, "END\n");
     fclose(f);
     rename(tmp, path);
@@ -186,6 +198,7 @@ void fme_cosave_load(const char *name) {
     fme_str_clear_all();
     fme_arr_clear_all();
     fme_aux_clear_saved();
+    fme_xstat_clear();
     FILE *f = fopen(path, "r");
     if (!f) {
         size_t n = strlen(path);
@@ -275,6 +288,9 @@ void fme_cosave_load(const char *name) {
                 fme_aux_put(xo, xm, xn, 2, map_form((uint32_t)strtod(v + 2, NULL)), NULL);
             else
                 fme_aux_put(xo, xm, xn, 1, strtod(v + 2, NULL), NULL);
+        } else if (!strcmp(t0, "C")) {
+            char *n = strtok_r(NULL, " ", &sv), *v = strtok_r(NULL, " ", &sv);
+            if (n && v) fme_xstat_set(unesc(n), (int32_t)strtol(v, NULL, 10));
         }
     }
     free(line);

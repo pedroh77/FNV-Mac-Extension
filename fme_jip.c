@@ -166,7 +166,19 @@ static void later_frame(void);
 static void events_dispatch(void);
 static void grads_frame(void);
 static unsigned ev_seen[5];
-static int nevh[3];   // defined with the events, further down
+enum {
+    EV_HIT,
+    EV_HEALTH,
+    EV_FIRE,
+    EV_MENU_OPEN,
+    EV_MENU_CLOSE,
+    EV_PROJ_IMPACT,
+    EV_CRAFTING,
+    EV_LOC_DISCOVER,
+    EV_USE_AID,
+    EV_KINDS
+};
+static int nevh[EV_KINDS];   // defined with the events, further down
 static void msgbox_frame(void);
 void fme_events_frame(void) {
     msgbox_frame();
@@ -2594,7 +2606,6 @@ static int c_fileexists(const FMECall *c, double *r) {
 // flags +0x58 (layout: the fnv_decomp's MiddleHighProcess::SetLastHitData).
 #include <pthread.h>
 #define FNV_LAST_HIT 0x008a5270u   // Actor::GetLastHitData (thiscall)
-enum { EV_HIT, EV_HEALTH, EV_FIRE, EV_KINDS };
 typedef struct {
     uint32_t script, filter;
 } EvHandler;
@@ -2608,18 +2619,25 @@ typedef struct {
 static GameEv evq[128];
 static int nevq;
 static unsigned ev_seen[5];
+static int ev_needs_actor(int kind) {
+    return kind == EV_HIT || kind == EV_HEALTH || kind == EV_FIRE || kind == EV_PROJ_IMPACT || kind == EV_USE_AID;
+}
 void fme_ev_hit_entry(CPU *c) {
     (void)c;
     ev_seen[3]++;
 }   // Actor::HitMe entered at all
 static pthread_mutex_t evmu = PTHREAD_MUTEX_INITIALIZER;
-static void ev_push(int kind, uint32_t actor, uint32_t other, float f) {
-    if (!nevh[kind] || actor < 0x10000) return;
+static void ev_push_raw(int kind, uint32_t actor_id, uint32_t other_id, float f) {
+    if (!nevh[kind] || (ev_needs_actor(kind) && !actor_id)) return;
     pthread_mutex_lock(&evmu);
-    if (nevq < 128) evq[nevq++] = (GameEv){kind, FORM_ID(actor), other >= 0x10000 ? FORM_ID(other) : 0, f};
+    if (nevq < 128) evq[nevq++] = (GameEv){kind, actor_id, other_id, f};
     pthread_mutex_unlock(&evmu);
 }
-static void ev_now(CPU *c, int kind, uint32_t actor, uint32_t other, float f);
+static void ev_now_raw(CPU *c, int kind, uint32_t actor_id, uint32_t other_id, float f);
+static void ev_now(CPU *c, int kind, uint32_t actor, uint32_t other, float f) {
+    if (actor < 0x10000u) return;
+    ev_now_raw(c, kind, FORM_ID(actor), other >= 0x10000u ? FORM_ID(other) : 0, f);
+}
 void fme_ev_hit(CPU *c) {   // Actor::HitMe past its hand-over to the task queue: [ebp-0x18] the actor
     uint32_t actor = rds32(c->ebp - 0x18);
     ev_seen[0]++;
@@ -2694,44 +2712,84 @@ static void events_dispatch(void) {
 // and no handler already running; otherwise the event waits for the frame hook as before. The guest registers and the
 // x87 / SSE state are put back afterwards: the game function goes on from where the hook found it.
 static int ev_depth;
-static void ev_now(CPU *c, int kind, uint32_t actor, uint32_t other, float f) {
+static void ev_now_raw(CPU *c, int kind, uint32_t actor_id, uint32_t other_id, float f) {
     {
         static int said;
         if (said < 12 && getenv("FME_ECHO_LOG")) {
             said++;
-            fx->log("ev_now kind %d actor %08x handlers %d main %d depth %d", kind, actor, nevh[kind],
+            fx->log("ev_now kind %d actor %08x handlers %d main %d depth %d", kind, actor_id, nevh[kind],
                     fme_game_thread_set && pthread_equal(pthread_self(), fme_game_thread), ev_depth);
         }
     }
-    if (!nevh[kind] || actor < 0x10000) return;
+    if (!nevh[kind] || (ev_needs_actor(kind) && !actor_id)) return;
     if (!fme_game_thread_set || !pthread_equal(pthread_self(), fme_game_thread) || ev_depth ||
         getenv("FME_EVENTS_LATE")) {
-        ev_push(kind, actor, other, f);
+        ev_push_raw(kind, actor_id, other_id, f);
         return;
     }
-    GameEv e = {kind, FORM_ID(actor), other >= 0x10000 ? FORM_ID(other) : 0, f};
+    GameEv e = {kind, actor_id, other_id, f};
     CPU saved = *c;
     ev_depth++;
     ev_run(&e, 0);
     ev_depth--;
     *c = saved;
 }
+void fme_ev_menu_open(CPU *c, uint32_t menu_id) {
+    ev_now_raw(c, EV_MENU_OPEN, 0, menu_id, 0);
+}
+void fme_ev_menu_close(CPU *c, uint32_t menu_id) {
+    ev_now_raw(c, EV_MENU_CLOSE, 0, menu_id, 0);
+}
+void fme_ev_proj_impact(CPU *c, uint32_t proj) {
+    if (proj >= 0x10000u) ev_now_raw(c, EV_PROJ_IMPACT, FORM_ID(proj), 0, 0);
+}
+void fme_ev_crafting(CPU *c, uint32_t base_obj, int32_t count) {
+    if (base_obj >= 0x10000u) ev_now_raw(c, EV_CRAFTING, 0, FORM_ID(base_obj), (float)count);
+}
+void fme_ev_loc_discover(CPU *c, uint32_t marker) {
+    if (marker >= 0x10000u) ev_now_raw(c, EV_LOC_DISCOVER, 0, FORM_ID(marker), 0);
+}
+void fme_ev_use_aid(CPU *c) {
+    uint32_t actor = c->ecx, item = rds32(c->esp + 4);
+    if (actor >= 0x10000u && item >= 0x10000u) ev_now_raw(c, EV_USE_AID, FORM_ID(actor), FORM_ID(item), 0);
+}
 static void ev_run(const GameEv *q, int i) {
     {
-        uint32_t actor = fx->lookup_form(q[i].actor);
-        if (!actor) return;
+        int kind = q[i].kind;
+        uint32_t actor = q[i].actor ? fx->lookup_form(q[i].actor) : 0;
+        if (ev_needs_actor(kind) && !actor) return;
         double args[2];
         int na = 0;
-        uint32_t weapon = 0;
-        if (q[i].kind == EV_HEALTH) {
+        uint32_t weapon = 0, extra_filter = 0;
+        if (kind == EV_HEALTH) {
             args[0] = q[i].f;
             args[1] = q[i].other;
             na = 2;
-        }
-        if (q[i].kind == EV_FIRE) {
+        } else if (kind == EV_FIRE) {
             weapon = fme_equipped_object(actor, 5);
             args[0] = weapon ? FORM_ID(weapon) : 0;
             na = 1;
+            extra_filter = weapon ? FORM_ID(weapon) : 0;
+        } else if (kind == EV_MENU_OPEN || kind == EV_MENU_CLOSE) {
+            args[0] = (double)q[i].other;
+            na = 1;
+            extra_filter = q[i].other;
+        } else if (kind == EV_PROJ_IMPACT) {
+            uint32_t base = rds32(actor + 0x20u);
+            extra_filter = base >= 0x10000u ? FORM_ID(base) : 0;
+        } else if (kind == EV_CRAFTING) {
+            args[0] = (double)q[i].other;
+            args[1] = (double)q[i].f;
+            na = 2;
+            extra_filter = q[i].other;
+        } else if (kind == EV_LOC_DISCOVER) {
+            args[0] = (double)q[i].other;
+            na = 1;
+            extra_filter = q[i].other;
+        } else if (kind == EV_USE_AID) {
+            args[0] = (double)q[i].other;
+            na = 1;
+            extra_filter = q[i].other;
         }
         static int said;
         if (said < 40 && getenv("FME_ECHO_LOG")) {
@@ -2747,15 +2805,19 @@ static void ev_run(const GameEv *q, int i) {
                 memcpy(&fl, hd + 0x58, 4);
                 memcpy(&loc, hd + 0x10, 4);
             }
+            static const char *const ev_names[EV_KINDS] = {
+                "hit",      "health damage", "shot",     "menu open", "menu close",
+                "proj imp", "crafting",      "discover", "use aid",
+            };
             fx->log(
                 "event %s on %08X: amount %g, other %08X, weapon %08X; its last hit: attacker %08X, damage %g, location %d, flags %x",
-                (const char *[]){"hit", "health damage", "shot"}[q[i].kind], q[i].actor, q[i].f, q[i].other,
+                ev_names[kind], q[i].actor, q[i].f, q[i].other,
                 weapon ? FORM_ID(weapon) : 0, att, dmg, (int)loc, fl);
         }
-        for (int h = 0; h < nevh[q[i].kind]; h++) {
-            uint32_t f = evh[q[i].kind][h].filter;
-            if (f && f != q[i].actor && !(weapon && f == FORM_ID(weapon))) continue;
-            fme_call_script(evh[q[i].kind][h].script, args, na, actor);
+        for (int h = 0; h < nevh[kind]; h++) {
+            uint32_t f = evh[kind][h].filter;
+            if (f && f != q[i].actor && !(extra_filter && f == extra_filter)) continue;
+            fme_call_script(evh[kind][h].script, args, na, actor);
         }
     }
 }
@@ -2790,6 +2852,51 @@ static int c_onhealth(const FMECall *c, double *r) {
 }
 static int c_onfire(const FMECall *c, double *r) {
     return ev_handler(c, r, EV_FIRE);
+}
+static int c_onmenuopen(const FMECall *c, double *r) {
+    ARGS(3);
+    if (!a[0].u) return 1;
+    ev_set(EV_MENU_OPEN, FORM_ID(a[0].u), HAS(2) ? a[2].u : 0, a[1].u != 0);
+    *r = 1;
+    return 1;
+}
+static int c_onmenuclose(const FMECall *c, double *r) {
+    ARGS(3);
+    if (!a[0].u) return 1;
+    ev_set(EV_MENU_CLOSE, FORM_ID(a[0].u), HAS(2) ? a[2].u : 0, a[1].u != 0);
+    *r = 1;
+    return 1;
+}
+static int c_onprojimpact(const FMECall *c, double *r) {
+    return ev_handler(c, r, EV_PROJ_IMPACT);
+}
+static int c_oncrafting(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!a[0].u) return 1;
+    ev_set(EV_CRAFTING, FORM_ID(a[0].u), 0, a[1].u != 0);
+    *r = 1;
+    return 1;
+}
+static int c_onlocdiscover(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!a[0].u) return 1;
+    ev_set(EV_LOC_DISCOVER, FORM_ID(a[0].u), 0, a[1].u != 0);
+    *r = 1;
+    return 1;
+}
+static int c_onuseaid(const FMECall *c, double *r) {
+    return ev_handler(c, r, EV_USE_AID);
+}
+static void ret_raw_id(double *r, uint32_t id);
+static int c_projimpactref(const FMECall *c, double *r) {
+    uint32_t id = 0;
+    if (c->this_obj >= 0x10000u) {
+        uint32_t imp = rds32(c->this_obj + 0x88u);
+        uint32_t refr = imp >= 0x10000u ? rds32(imp) : 0;
+        if (refr >= 0x10000u) id = FORM_ID(refr);
+    }
+    ret_raw_id(r, id);
+    return 1;
 }
 static const uint8_t *last_hit(const FMECall *c) {
     if (!is_actor(c->this_obj)) return NULL;
@@ -2967,8 +3074,10 @@ static struct {
     uint32_t kinds;
 } nosave[256];
 static int n_nosave;
+static void fme_ttw_util_reset(void);
 void fme_nosave_reset(void) {
     n_nosave = 0;
+    fme_ttw_util_reset();
 }
 static int saves_blocked(uint32_t kinds) {
     for (int i = 0; i < n_nosave; i++)
@@ -3355,6 +3464,7 @@ int fme_jip_removemeiralt(const FMECall *c, double *r);
 int fme_jip_removeitemtarget(const FMECall *c, double *r);
 int fme_jip_movetocontainer(const FMECall *c, double *r);
 int fme_jip_castimmediate(const FMECall *c, double *r);
+int fme_jip_additemalt(const FMECall *c, double *r);
 
 // ---- commands Functional Post Game Ending uses (behaviour read from JIP LN NVSE's and JohnnyGuitar NVSE's sources) ----
 // GetNVSEVersionFull (JIP): xNVSE's version as major + minor / 10 + build / 100 (the build's low 4 bits): 6.49 for the
@@ -3364,6 +3474,412 @@ static int c_nvseversionfull(const FMECall *c, double *r) {
     const char *e = getenv("FME_NVSE_VERSION");
     int v = e ? atoi(e) : 6;
     *r = v == 6 ? 6.49 : v;
+    return 1;
+}
+// GetIsLAA (JIP): 2 = LAA + 4GB patched (MacBeth runs with a full 4 GiB guest window on 64-bit arm64).
+static int c_getislaa(const FMECall *c, double *r) {
+    (void)c;
+    *r = 2;
+    return 1;
+}
+// IsDLLLoaded name [checkMode] (JohnnyGuitar): returns 1 for extender DLLs FME stands in for natively, 0 otherwise.
+static int c_isdllloaded(const FMECall *c, double *r) {
+    ARGS(2);
+    *r = 0;
+    const char *s = a[0].s;
+    if (!s || !*s) return 1;
+    const char *base = s;
+    for (const char *p = s; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    char stem[128];
+    snprintf(stem, sizeof stem, "%s", base);
+    size_t l = strlen(stem);
+    if (l >= 4 && !strcasecmp(stem + l - 4, ".dll")) stem[l - 4] = 0;
+    static const char *const provided[] = {
+        "nvse_1_4", "jip_nvse", "johnnyguitar", "knvse", "mcm",
+        "ui_organizer", "showoffnvse", "ttw_nvse", "nvse_stewie_tweaks",
+    };
+    for (size_t i = 0; i < sizeof provided / sizeof provided[0]; i++)
+        if (!strcasecmp(stem, provided[i])) {
+            *r = 1;
+            break;
+        }
+    return 1;
+}
+// ArchiveManager::OpenArchive (0xaf4f82): JIP LN .override BSAs prepend to the head of the archive list.
+int fme_bsa_is_override(uint32_t name_va) {
+    const char *name = gp(name_va);
+    if (!name || !*name) return 0;
+    char rel[512];
+    size_t n = 0;
+    for (const char *p = name; *p && n + 1 < sizeof rel; p++) rel[n++] = (*p == '\\') ? '/' : *p;
+    rel[n] = 0;
+    const char *s = rel;
+    while (s[0] == '.' && s[1] == '/') s += 2;
+    while (*s == '/') s++;
+    if (!strncasecmp(s, "Data/", 5)) s += 5;
+    size_t sl = strlen(s);
+    if (sl < 5 || strcasecmp(s + sl - 4, ".bsa")) return 0;
+    char cand[1024];
+    snprintf(cand, sizeof cand, "%s/Data/%.*s.override", rt_game_dir, (int)(sl - 4), s);
+    if (access(cand, F_OK) == 0) {
+        rt_log("FME: .override BSA promoted to head: %s", s);
+        return 1;
+    }
+    snprintf(cand, sizeof cand, "%s/Data/%s.override", rt_game_dir, s);
+    if (access(cand, F_OK) == 0) {
+        rt_log("FME: .override BSA promoted to head: %s", s);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- Phase 2 TTW commands: ShowOff, TTW NVSE, JohnnyGuitar, and core JIP LN ----
+
+// JohnnyGuitar Extra Misc Stats (persisted in <save>.fme via fme_cosave.c)
+typedef struct {
+    char name[128];
+    int32_t val;
+} ExtraMiscStat;
+static ExtraMiscStat xstats[128];
+static int nxstats;
+static int xstat_find(const char *name) {
+    if (!name || !*name) return -1;
+    for (int i = 0; i < nxstats; i++)
+        if (!strcasecmp(xstats[i].name, name)) return i;
+    return -1;
+}
+int fme_xstat_count(void) { return nxstats; }
+const char *fme_xstat_name(int i) { return (i >= 0 && i < nxstats) ? xstats[i].name : NULL; }
+int32_t fme_xstat_val(int i) { return (i >= 0 && i < nxstats) ? xstats[i].val : 0; }
+void fme_xstat_clear(void) { nxstats = 0; }
+void fme_xstat_set(const char *name, int32_t val) {
+    if (!name || !*name) return;
+    int i = xstat_find(name);
+    if (i < 0) {
+        if (nxstats >= 128) return;
+        i = nxstats++;
+        snprintf(xstats[i].name, sizeof xstats[i].name, "%s", name);
+    }
+    xstats[i].val = val;
+}
+static int c_initextramiscstat(const FMECall *c, double *r) {
+    ARGS(1);
+    if (a[0].s && a[0].s[0] && xstat_find(a[0].s) < 0) fme_xstat_set(a[0].s, 0);
+    *r = 1;
+    return 1;
+}
+static int c_getextramiscstat(const FMECall *c, double *r) {
+    ARGS(1);
+    int i = xstat_find(a[0].s);
+    *r = i >= 0 ? (double)xstats[i].val : 0;
+    return 1;
+}
+static int c_modextramiscstat(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!a[0].s || !a[0].s[0]) return 1;
+    int i = xstat_find(a[0].s);
+    int32_t cur = i >= 0 ? xstats[i].val : 0;
+    int32_t nv = cur + (int32_t)a[1].u;
+    fme_xstat_set(a[0].s, nv);
+    *r = (double)nv;
+    return 1;
+}
+// GetQuestFailed quest (JohnnyGuitar): TESQuest::questFlags (+0x3c) bit 0x40 (kFailed)
+static int c_getquestfailed(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t q = a[0].u;
+    *r = (q && rds8(q + 4) == 71 && (rds8(q + 0x3c) & 0x40)) ? 1 : 0;
+    return 1;
+}
+// GetActorHasBaseFlag bit [actorBase] (ShowOff NVSE): TESActorBaseData::flags (+4) bit test
+static int c_getactorhasbaseflag(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t bit = a[0].u;
+    uint32_t f = (HAS(1) && a[1].u) ? a[1].u : (c->this_obj ? rds32(c->this_obj + 0x20) : 0);
+    uint32_t bd = (f && bit < 32) ? fme_component(f, "TESActorBaseData") : 0;
+    *r = bd ? (double)((rds32(bd + 4) >> bit) & 1u) : 0;
+    return 1;
+}
+// SetPCYoung flag (TTW NVSE): PlayerCharacter::SetIsYoung (0x969820)
+static int c_setpcyoung(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t p = player(), flag = a[0].u != 0;
+    if (p) fx->call_this(0x00969820u, p, 1, &flag);
+    *r = 1;
+    return 1;
+}
+// TTW_GetPlugins (TTW NVSE): returns NVSE array of [modName, headerVersion] for every loaded plugin
+static int c_ttw_getplugins(const FMECall *c, double *r) {
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    *r = id;
+    uint32_t dh = rds32(0x011c3f2cu), n = dh ? rds32(dh + 0x218) : 0;
+    for (uint32_t i = 0; i < n && i < 255; i++) {
+        uint32_t tf = rds32(dh + 0x21c + 4u * i);
+        if (!tf) continue;
+        uint32_t sub = fme_arr_new(ARR_ARRAY, mod2(c));
+        Val vn = {.type = V_STR, .s = (char *)gp(tf + 0x20)};
+        Val vv = {.type = V_NUM, .n = (double)rdsf(tf + 0x3dc)};
+        fme_arr_push(sub, &vn);
+        fme_arr_push(sub, &vv);
+        Val vs = {.type = V_ARR, .arr = sub};
+        fme_arr_push(id, &vs);
+    }
+    return 1;
+}
+// TTW_EnableRadioFix enable (TTW NVSE): toggles Capital Wasteland radio fix state
+static int ttw_radio_fix;
+static int c_ttw_enableradiofix(const FMECall *c, double *r) {
+    ARGS(1);
+    ttw_radio_fix = a[0].u != 0;
+    *r = ttw_radio_fix;
+    return 1;
+}
+// GetActorValueModifier av [filter=3] (JIP): bit 1 permanent (vtable +0x18), bit 2 temporary (vtable +0x10)
+static int c_getavmod(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t ref = c->this_obj;
+    if (!ref || (rds8(ref + 4) != 59 && rds8(ref + 4) != 60)) return 1;
+    uint32_t av = a[0].u;
+    int filt = HAS(1) ? (int)a[1].u : 3;
+    uint32_t owner = ref + 0xa4u, vt = rds32(owner);
+    if (!vt) return 1;
+    double sum = 0;
+    if (filt & 1) {
+        fx->call_this(rds32(vt + 0x18), owner, 1, &av);
+        sum += fpop(c);
+    }
+    if (filt & 2) {
+        fx->call_this(rds32(vt + 0x10), owner, 1, &av);
+        sum += fpop(c);
+    }
+    *r = sum;
+    return 1;
+}
+// GetFormFromMod modName hexID (JIP): resolves a form by plugin filename and hex local form ID
+static int c_getformfrommod(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!a[0].s || !a[1].s) return 1;
+    uint32_t dh = rds32(0x011c3f2cu), n = dh ? rds32(dh + 0x218) : 0;
+    for (uint32_t i = 0; i < n && i < 255; i++) {
+        uint32_t tf = rds32(dh + 0x21c + 4u * i);
+        const char *nm = tf ? (const char *)gp(tf + 0x20) : NULL;
+        if (nm && !strcasecmp(nm, a[0].s)) {
+            uint32_t raw = (uint32_t)strtoul(a[1].s, NULL, 16);
+            ret_id(r, fx->lookup_form((i << 24) | (raw & 0x00ffffffu)));
+            return 1;
+        }
+    }
+    return 1;
+}
+// GetKiller (JIP): Actor::killer (+0xc0)
+static int c_getkiller(const FMECall *c, double *r) {
+    uint32_t ref = c->this_obj;
+    if (ref && (rds8(ref + 4) == 59 || rds8(ref + 4) == 60)) ret_id(r, rds32(ref + 0xc0u));
+    return 1;
+}
+// GetCurrentAmmo (JIP): reference-version of GetPlayerCurrentAmmo
+static int c_getcurrentammo(const FMECall *c, double *r) {
+    uint32_t actor = c->this_obj;
+    uint32_t w = actor ? fme_equipped_object(actor, 5) : 0;
+    ret_id(r, w ? fx->call_this(FNV_WEAP_AMMO, w, 1, &actor) : 0);
+    return 1;
+}
+// GetCreatureType [actorBase] (JIP): TESCreature::type (+0x12c), -1 if not a creature
+static int c_getcreaturetype(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = (HAS(0) && a[0].u) ? a[0].u : (c->this_obj ? rds32(c->this_obj + 0x20) : 0);
+    *r = (f && rds8(f + 4) == 43) ? (double)rds8(f + 0x12cu) : -1.0;
+    return 1;
+}
+// GetCellImageSpace cell (JIP): TESObjectCELL ExtraDataList (+0x28), ExtraCellImageSpace (0x59) -> +0xc
+static int c_getcellimagespace(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t cell = a[0].u;
+    if (cell && rds8(cell + 4) == 57) {
+        uint32_t t = 0x59u, x = fx->call_this(0x00410220u, cell + 0x28u, 1, &t);
+        ret_id(r, x ? rds32(x + 0x0cu) : 0);
+    }
+    return 1;
+}
+// GetPerkFlag perk flag (JIP): 0 isTrait (+0x38), 1 isPlayable (+0x3b), 2 isHidden (+0x3c)
+static int c_getperkflag(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t perk = a[0].u, flag = a[1].u;
+    if (!perk || rds8(perk + 4) != 86) return 1;
+    if (flag == 0) *r = rds8(perk + 0x38u) != 0;
+    else if (flag == 1) *r = rds8(perk + 0x3bu) != 0;
+    else if (flag == 2) *r = rds8(perk + 0x3cu) != 0;
+    return 1;
+}
+// GetPerkEntryCount perk (JIP): count of BGSPerk::entries (+0x48)
+static int c_getperkentrycount(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t perk = a[0].u, cnt = 0;
+    if (perk && rds8(perk + 4) == 86) {
+        for (uint32_t node = perk + 0x48u; node; node = rds32(node + 4))
+            if (rds32(node)) cnt++;
+    }
+    *r = cnt;
+    return 1;
+}
+// GetNthPerkEntryType perk idx (JIP): 6 Quest, 5 Ability, 1..4 EntryPointFunctionData subclass
+static int c_getnthperkentrytype(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t e = perk_entry(a[0].u, (int)a[1].u);
+    if (!e) return 1;
+    uint32_t vt = rds32(e);
+    if (vt == 0x01046b84u) *r = 6;
+    else if (vt == 0x01046c44u) *r = 5;
+    else if (vt == 0x01046d0cu) {
+        uint32_t d = rds32(e + 0xc), dvt = d ? rds32(d) : 0;
+        if (dvt == 0x010462c0u) *r = 1;
+        else if (dvt == 0x01046300u) *r = 2;
+        else if (dvt == 0x01046320u) *r = 3;
+        else if (dvt == 0x01046340u) *r = 4;
+    }
+    return 1;
+}
+// GetPlayerPerks (JIP): PlayerCharacter::perkRanksPC (+0x87c)
+static int c_getplayerperks(const FMECall *c, double *r) {
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    *r = id;
+    uint32_t p = player();
+    if (!p) return 1;
+    for (uint32_t node = p + 0x87cu; node; node = rds32(node + 4)) {
+        uint32_t pr = rds32(node), perk = pr ? rds32(pr) : 0;
+        if (perk) {
+            Val v = {.type = V_FORM, .form = rds32(perk + 0xc)};
+            fme_arr_push(id, &v);
+        }
+    }
+    return 1;
+}
+// GetLoadedTypeArray typeID [modIdx=-1] (JIP): walks allFormsMap (0x011c54c0)
+static int c_getloadedtypearray(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t want = a[0].u;
+    int mod_filter = HAS(1) ? (int)a[1].u : -1;
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    *r = id;
+    uint32_t map = rds32(0x011c54c0u);
+    if (!map) return 1;
+    uint32_t nb = rds32(map + 4), buckets = rds32(map + 8);
+    if (!buckets || nb > (1u << 20)) return 1;
+    for (uint32_t i = 0; i < nb; i++) {
+        for (uint32_t ent = rds32(buckets + 4u * i); ent; ent = rds32(ent)) {
+            uint32_t form = rds32(ent + 8);
+            if (!form || rds8(form + 4) != want) continue;
+            uint32_t fid = rds32(form + 0xc);
+            if (mod_filter >= 0 && (int)(fid >> 24) != mod_filter) continue;
+            Val v = {.type = V_FORM, .form = fid};
+            fme_arr_push(id, &v);
+        }
+    }
+    return 1;
+}
+// GetTeammates (JIP): PlayerCharacter::teammates (+0x5fc)
+static int c_getteammates(const FMECall *c, double *r) {
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    *r = id;
+    uint32_t p = player();
+    if (!p) return 1;
+    for (uint32_t node = p + 0x5fcu; node; node = rds32(node + 4)) {
+        uint32_t tm = rds32(node);
+        if (tm) {
+            Val v = {.type = V_FORM, .form = rds32(tm + 0xc)};
+            fme_arr_push(id, &v);
+        }
+    }
+    return 1;
+}
+// GetDestructionDataNumStages form (JIP): BGSDestructibleObjectForm::data (+4) -> stageCount (+4)
+static int c_getdestrnumstages(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = a[0].u;
+    if (f && rds8(f + 4) >= 58 && rds8(f + 4) <= 64) f = rds32(f + 0x20);
+    uint32_t d = f ? fme_component(f, "BGSDestructibleObjectForm") : 0;
+    uint32_t data = d ? rds32(d + 4) : 0;
+    *r = data ? (double)rds8(data + 4) : 0;
+    return 1;
+}
+// SetObjectEffect item effect (JIP): TESEnchantableForm::enchantItem (+4)
+static int c_setobjecteffect(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = a[0].u;
+    if (f && rds8(f + 4) >= 58 && rds8(f + 4) <= 64) f = rds32(f + 0x20);
+    uint32_t ench = f ? fme_component(f, "TESEnchantableForm") : 0;
+    if (ench) {
+        wrs32(ench + 4, a[1].u);
+        *r = 1;
+    }
+    return 1;
+}
+// SetExplosionTraitForm explosion traitID newForm (JIP): traits 0..6 on BGSExplosion
+static int c_setexplosiontraitform(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t ex = a[0].u, trait = a[1].u;
+    if (!ex || rds8(ex + 4) != 81 || trait > 6) return 1;
+    static const uint32_t offs[7] = {0x80, 0x84, 0x94, 0x90, 0x70, 0x58, 0x6c};
+    wrs32(ex + offs[trait], a[2].u);
+    *r = 1;
+    return 1;
+}
+// DisableNavMeshAlt / EnableNavMeshAlt navmesh (JIP): NavMesh singleton (0x6c0720) -> 0x6c1150 / 0x6c1130
+static int navmesh_alt(const FMECall *c, double *r, int disable) {
+    ARGS(1);
+    uint32_t f = a[0].u;
+    if (!f) return 1;
+    uint32_t id = rds32(f + 0xc);
+    uint32_t mgr = fx->call(0x006c0720u, 0, NULL);
+    if (mgr) fx->call_this(disable ? 0x006c1150u : 0x006c1130u, mgr, 1, &id);
+    *r = 1;
+    return 1;
+}
+static int c_disablenavmeshalt(const FMECall *c, double *r) { return navmesh_alt(c, r, 1); }
+static int c_enablenavmeshalt(const FMECall *c, double *r) { return navmesh_alt(c, r, 0); }
+// GetItemRefCurrentHealth [baseHealth] (JIP): ExtraHealth (0x25, float +0xc), or base TESHealthForm (+4)
+static int c_getitemrefhealth(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ref = c->this_obj;
+    if (!ref) return 1;
+    uint32_t t = 0x25u, x = fx->call_this(0x00410220u, ref + 0x44u, 1, &t);
+    if (x) {
+        *r = (double)rdsf(x + 0x0cu);
+        return 1;
+    }
+    uint32_t base = rds32(ref + 0x20), hf = base ? fme_component(base, "TESHealthForm") : 0;
+    *r = hf ? (double)rds32(hf + 4) : 0;
+    return 1;
+}
+// MoveToEditorPosition [resetTransform] (JIP): ExtraStartingPosition (0x0f) + ExtraStartingWorldOrCell (0x49)
+static int c_movetoeditorpos(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ref = c->this_obj;
+    if (!ref) return 1;
+    uint32_t t_pos = 0x0fu, xpos = fx->call_this(0x00410220u, ref + 0x44u, 1, &t_pos);
+    if (!xpos) return 1;
+    uint32_t t_wc = 0x49u, xwc = fx->call_this(0x00410220u, ref + 0x44u, 1, &t_wc);
+    uint32_t wc = xwc ? rds32(xwc + 0x0cu) : 0, cell = 0, world = 0;
+    if (wc && rds8(wc + 4) == 57) {
+        cell = wc;
+        world = rds32(cell + 0xc0u);
+    } else if (wc && rds8(wc + 4) == 65) {
+        world = wc;
+        cell = rds32(world + 0x38u);
+    } else {
+        cell = rds32(ref + 0x40u);
+        world = cell ? rds32(cell + 0xc0u) : 0;
+    }
+    uint32_t pos_va = xpos + 0x0cu;
+    uint32_t rot_z = rds32(xpos + 0x20u);
+    fx->call_this(0x00575830u, ref, 1, &pos_va);
+    fx->call_this(0x005757d0u, ref, 1, &rot_z);
+    if (cell != rds32(ref + 0x40u) || (cell == 0 && world != 0)) {
+        uint32_t ma[3] = {ref, cell, world};
+        fx->call(0x00573800u, 3, ma);
+    }
+    *r = 1;
     return 1;
 }
 // the game's time globals (GameTimeGlobals at 0x11de7b8: TESGlobal* year, month (0-based), day, hour, days passed);
@@ -3518,6 +4034,532 @@ static void msgbox_frame(void) {
         double arg = b;
         fme_call_script(FORM_ID(s), &arg, 1, 0);
     }
+}
+
+// ---- Tale of Two Wastelands (Phase 2B: 13 JIP LN utilities) ----
+// IsAnimPlayingEx category [subType] [flags] [unused]
+// Classification table {category, subType, flags} for FNV animation group IDs 0..244.
+static const uint8_t anim_cls[245][3] = {
+    {1, 1, 0},  {1, 1, 0},  {1, 1, 0},  {2, 1, 0},  {2, 2, 0},  {2, 3, 0},  {2, 4, 0},  {2, 1, 1},  {2, 2, 1},
+    {2, 3, 1},  {2, 4, 1},  {2, 1, 2},  {2, 2, 2},  {2, 3, 2},  {2, 4, 2},  {2, 3, 4},  {2, 4, 4},  {3, 0, 0},
+    {3, 0, 1},  {3, 0, 2},  {3, 0, 4},  {3, 0, 5},  {3, 0, 6},  {1, 2, 0},  {1, 2, 0},  {1, 2, 0},  {3, 1, 0},
+    {3, 1, 1},  {3, 1, 2},  {3, 1, 4},  {3, 1, 5},  {3, 1, 6},  {3, 2, 0},  {3, 2, 1},  {3, 2, 2},  {3, 2, 4},
+    {3, 2, 5},  {3, 2, 6},  {3, 3, 0},  {3, 3, 1},  {3, 3, 2},  {3, 3, 4},  {3, 3, 5},  {3, 3, 6},  {3, 4, 0},
+    {3, 4, 1},  {3, 4, 2},  {3, 4, 4},  {3, 4, 5},  {3, 4, 6},  {3, 5, 0},  {3, 5, 1},  {3, 5, 2},  {3, 5, 4},
+    {3, 5, 5},  {3, 5, 6},  {3, 6, 0},  {3, 6, 1},  {3, 6, 2},  {3, 6, 4},  {3, 6, 5},  {3, 6, 6},  {3, 7, 0},
+    {3, 7, 1},  {3, 7, 2},  {3, 7, 4},  {3, 7, 5},  {3, 7, 6},  {3, 8, 0},  {3, 8, 1},  {3, 8, 2},  {3, 8, 4},
+    {3, 8, 5},  {3, 8, 6},  {3, 10, 0}, {3, 10, 1}, {3, 10, 2}, {3, 10, 4}, {3, 10, 5}, {3, 10, 6}, {3, 11, 0},
+    {3, 11, 1}, {3, 11, 2}, {3, 11, 4}, {3, 11, 5}, {3, 11, 6}, {3, 12, 0}, {3, 12, 1}, {3, 12, 2}, {3, 12, 4},
+    {3, 12, 5}, {3, 12, 6}, {3, 23, 0}, {3, 23, 0}, {3, 23, 0}, {3, 23, 0}, {3, 23, 0}, {3, 23, 0}, {3, 23, 0},
+    {3, 23, 0}, {3, 23, 0}, {3, 23, 0}, {3, 21, 0}, {3, 21, 1}, {3, 21, 2}, {3, 21, 4}, {3, 21, 5}, {3, 21, 6},
+    {3, 22, 0}, {3, 22, 1}, {3, 22, 2}, {3, 22, 4}, {3, 22, 5}, {3, 22, 6}, {3, 13, 0}, {3, 13, 1}, {3, 13, 2},
+    {3, 13, 4}, {3, 13, 5}, {3, 13, 6}, {3, 14, 0}, {3, 14, 1}, {3, 14, 2}, {3, 14, 4}, {3, 14, 5}, {3, 14, 6},
+    {3, 15, 0}, {3, 15, 1}, {3, 15, 2}, {3, 15, 4}, {3, 15, 5}, {3, 15, 6}, {3, 16, 0}, {3, 16, 1}, {3, 16, 2},
+    {3, 16, 4}, {3, 16, 5}, {3, 16, 6}, {3, 17, 0}, {3, 17, 1}, {3, 17, 2}, {3, 17, 4}, {3, 17, 5}, {3, 17, 6},
+    {3, 9, 0},  {3, 9, 1},  {3, 9, 2},  {3, 9, 4},  {3, 9, 5},  {3, 9, 6},  {3, 18, 0}, {3, 18, 1}, {3, 18, 2},
+    {3, 18, 4}, {3, 18, 5}, {3, 18, 6}, {3, 19, 0}, {3, 19, 1}, {3, 19, 2}, {3, 19, 4}, {3, 19, 5}, {3, 19, 6},
+    {3, 20, 0}, {3, 20, 1}, {3, 20, 2}, {3, 20, 4}, {3, 20, 5}, {3, 20, 6}, {1, 0, 0},  {1, 0, 0},  {1, 3, 0},
+    {1, 3, 0},  {1, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},
+    {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},
+    {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},  {4, 0, 0},
+    {4, 0, 0},  {4, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},
+    {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},
+    {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {5, 0, 0},  {1, 0, 0},  {1, 0, 0},
+    {1, 0, 0},  {1, 0, 0},  {2, 5, 0},  {2, 5, 0},  {2, 5, 0},  {1, 4, 0},  {1, 4, 0},  {1, 4, 0},  {1, 4, 0},
+    {1, 4, 0},  {1, 4, 0},  {2, 5, 0},  {2, 5, 0},  {2, 5, 0},  {2, 5, 0},  {1, 0, 0},  {2, 5, 0},  {2, 5, 0},
+    {2, 5, 0},  {2, 5, 0},
+};
+static int c_isanimplayingex(const FMECall *c, double *r) {
+    ARGS(4);
+    uint32_t ref = c->this_obj;
+    if (!is_actor(ref)) return 1;
+    uint32_t cat = a[0].u, sub = HAS(1) ? a[1].u : 0, fl = HAS(2) ? a[2].u : 0;
+    uint32_t ad = fx->call_this(rds32(rds32(ref) + 0x1e4u), ref, 0, NULL);
+    if (ad < 0x10000u) return 1;
+    for (int i = 0; i < 8; i++) {
+        uint32_t gid = rds16(ad + 0x4cu + (uint32_t)i * 2u) & 0xffu;
+        if (gid >= 245) continue;
+        if (anim_cls[gid][0] != cat) continue;
+        if (cat < 4 && sub && anim_cls[gid][1] != sub) continue;
+        if (fl && !(anim_cls[gid][2] & fl)) continue;
+        *r = 1;
+        return 1;
+    }
+    return 1;
+}
+
+// IsMusicPlaying [mediaSet] / SetMusicState state: PlayingMusic singleton at 0x011dd0f0
+static int fme_music_paused;
+static int c_setmusicstate(const FMECall *c, double *r) {
+    ARGS(1);
+    int st = a[0].u != 0;
+    fme_music_paused = st;
+    wrs8(0x011dd0f0u + 0x222u, (uint8_t)st);
+    *r = 1;
+    return 1;
+}
+static int c_ismusicplaying(const FMECall *c, double *r) {
+    ARGS(1);
+    if (rds8(0x011dd0f0u + 0x222u) != 0 || fme_music_paused) {
+        *r = 1;
+        return 1;
+    }
+    uint8_t flags = rds8(0x011dd0f0u + 0x220u) | rds8(0x011dd0f0u + 0x221u);
+    *r = (flags & 0x10u) ? 2 : 0;
+    return 1;
+}
+
+// ToggleCraftingMessages [enable]: suppresses RecipeMenu's QueueUIMessage at 0x7289e5 via fme_mute_ui
+int fme_crafting_msgs = 1;
+static _Thread_local int craft_msg_muted;
+void fme_craft_msg_begin(void) {
+    extern int fme_mute_ui;
+    craft_msg_muted = 0;
+    if (!fme_crafting_msgs) {
+        fme_mute_ui++;
+        craft_msg_muted = 1;
+    }
+}
+void fme_craft_msg_end(void) {
+    extern int fme_mute_ui;
+    if (craft_msg_muted) {
+        if (fme_mute_ui > 0) fme_mute_ui--;
+        craft_msg_muted = 0;
+    }
+}
+static int c_togglecraftingmessages(const FMECall *c, double *r) {
+    ARGS(1);
+    if (HAS(0)) fme_crafting_msgs = a[0].u != 0;
+    *r = fme_crafting_msgs;
+    return 1;
+}
+
+// MarkActivatorAshPile activator / AttachAshPileEx activator
+static uint32_t ash_piles[32];
+static int n_ash_piles;
+int fme_is_ash_pile(uint32_t form_id) {
+    for (int i = 0; i < n_ash_piles; i++)
+        if (ash_piles[i] == form_id) return 1;
+    return 0;
+}
+static int c_markactivatorashpile(const FMECall *c, double *r) {
+    ARGS(1);
+    if (a[0].u < 0x10000u) return 1;
+    uint32_t id = FORM_ID(a[0].u);
+    if (!fme_is_ash_pile(id) && n_ash_piles < 32) ash_piles[n_ash_piles++] = id;
+    *r = 1;
+    return 1;
+}
+static int c_attachashpileex(const FMECall *c, double *r) {
+    ARGS(1);
+    if (a[0].u < 0x10000u || c->this_obj < 0x10000u) return 1;
+    uint32_t scratch = fx->alloc(32);
+    if (!scratch) return 1;
+    memset(gp(scratch), 0, 32);
+    uint32_t prev = rds32(0x011ca280u);
+    wrs32(0x011ca280u, a[0].u);
+    uint32_t args[8] = {0, scratch, c->this_obj, c->containing_obj, c->script, c->locals, scratch + 8, scratch + 16};
+    fx->call(0x005db870u, 8, args);
+    wrs32(0x011ca280u, prev);
+    fx->free(scratch);
+    *r = 1;
+    return 1;
+}
+
+// SetTerminalUIModel terminalOrList [nifPath]: swaps [0x11a0bb0] at 0x7fef1e based on ComputersMenu target
+static struct {
+    uint32_t id;
+    char path[260];
+    uint32_t guest_str;
+} term_models[128];
+static int n_term_models;
+static void term_model_set_one(uint32_t id, const char *path) {
+    int idx = -1;
+    for (int i = 0; i < n_term_models; i++)
+        if (term_models[i].id == id) {
+            idx = i;
+            break;
+        }
+    if (!path || !path[0]) {
+        if (idx >= 0) {
+            if (term_models[idx].guest_str) fx->free(term_models[idx].guest_str);
+            term_models[idx] = term_models[--n_term_models];
+        }
+        return;
+    }
+    if (idx < 0) {
+        if (n_term_models >= 128) return;
+        idx = n_term_models++;
+        memset(&term_models[idx], 0, sizeof term_models[idx]);
+        term_models[idx].id = id;
+    }
+    snprintf(term_models[idx].path, sizeof term_models[idx].path, "%s", path);
+    if (term_models[idx].guest_str) fx->free(term_models[idx].guest_str);
+    size_t len = strlen(term_models[idx].path) + 1;
+    uint32_t g = fx->alloc((uint32_t)len);
+    if (g) memcpy(gp(g), term_models[idx].path, len);
+    term_models[idx].guest_str = g;
+}
+static int c_setterminalmodel(const FMECall *c, double *r) {
+    ARGS(2);
+    if (a[0].u < 0x10000u) return 1;
+    const char *path = HAS(1) ? a[1].s : "";
+    if (rds8(a[0].u + 4) == 85) {
+        for (uint32_t m = a[0].u + 0x18u; m; m = rds32(m + 4)) {
+            uint32_t item = rds32(m);
+            if (item >= 0x10000u) term_model_set_one(FORM_ID(item), path);
+        }
+    } else {
+        term_model_set_one(FORM_ID(a[0].u), path);
+    }
+    *r = 1;
+    return 1;
+}
+void fme_terminal_model_hook(void) {
+    static uint32_t orig_term_nif;
+    if (!orig_term_nif) orig_term_nif = rds32(0x011a0bb0u);
+    uint32_t desired = orig_term_nif;
+    uint32_t cm = rds32(0x011d9334u);
+    if (cm >= 0x10000u && n_term_models > 0) {
+        uint32_t tref = rds32(cm + 0xacu);
+        uint32_t tbase = rds32(cm + 0xa8u);
+        if (tbase < 0x10000u && tref >= 0x10000u) tbase = rds32(tref + 0x20u);
+        uint32_t ref_id = tref >= 0x10000u ? FORM_ID(tref) : 0;
+        uint32_t base_id = tbase >= 0x10000u ? FORM_ID(tbase) : 0;
+        for (int i = 0; i < n_term_models; i++) {
+            if ((ref_id && term_models[i].id == ref_id) || (base_id && term_models[i].id == base_id)) {
+                if (term_models[i].guest_str) desired = term_models[i].guest_str;
+                break;
+            }
+        }
+    }
+    if (desired && rds32(0x011a0bb0u) != desired) {
+        wrs32(0x011a0bb0u, desired);
+        fx->call(0x007ffe00u, 0, NULL);
+    }
+}
+
+// PushObject x y z force [originRef]: applies Havok linear velocity to target's bhkWorldObject
+static int c_pushobject(const FMECall *c, double *r) {
+    ARGS(5);
+    uint32_t ref = c->this_obj;
+    if (ref < 0x10000u) return 1;
+    uint32_t orig = (HAS(4) && a[4].u >= 0x10000u) ? a[4].u : ref;
+    float ox = rdsf(orig + 0x30u) + a[0].f;
+    float oy = rdsf(orig + 0x34u) + a[1].f;
+    float oz = rdsf(orig + 0x38u) + a[2].f;
+    float dx = rdsf(ref + 0x30u) - ox;
+    float dy = rdsf(ref + 0x34u) - oy;
+    float dz = rdsf(ref + 0x38u) - oz;
+    float len = sqrtf(dx * dx + dy * dy + dz * dz);
+    float force = a[3].f * 0.0142875f;
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    if (len > 1e-4f) {
+        float s = force / len;
+        vx = dx * s;
+        vy = dy * s;
+        vz = dz * s;
+    } else if (a[0].f != 0.0f || a[1].f != 0.0f || a[2].f != 0.0f) {
+        float alen = sqrtf(a[0].f * a[0].f + a[1].f * a[1].f + a[2].f * a[2].f);
+        float s = force / alen;
+        vx = a[0].f * s;
+        vy = a[1].f * s;
+        vz = a[2].f * s;
+    }
+    uint32_t st = rds32(ref + 0x64u);
+    uint32_t root = st >= 0x10000u ? rds32(st + 0x14u) : 0;
+    uint32_t col = root >= 0x10000u ? rds32(root + 0x1cu) : 0;
+    uint32_t body = col >= 0x10000u ? rds32(col + 0x10u) : 0;
+    if (body >= 0x10000u) {
+        uint32_t raw = fx->alloc(32);
+        if (raw) {
+            uint32_t vec = (raw + 15u) & ~15u;
+            wrsf(vec + 0u, vx);
+            wrsf(vec + 4u, vy);
+            wrsf(vec + 8u, vz);
+            wrsf(vec + 12u, 0.0f);
+            fx->call_this(0x00561690u, body, 1, &vec);
+            fx->free(raw);
+        }
+    }
+    *r = 1;
+    return 1;
+}
+
+// Per-load utility sets: combat disabled, interaction disabled, script waits, non-cannibalizable corpses
+static uint32_t no_combat_refs[64];
+static int n_no_combat;
+static uint32_t no_interact_ids[64];
+static int n_no_interact;
+static struct {
+    uint32_t script, locals;
+    int rem;
+} script_waits[32];
+static int n_script_waits;
+static uint32_t no_cannibal_refs[64];
+static int n_no_cannibal;
+
+static void idset_update(uint32_t *arr, int *n, int cap, uint32_t id, int add) {
+    int at = -1;
+    for (int i = 0; i < *n; i++)
+        if (arr[i] == id) {
+            at = i;
+            break;
+        }
+    if (add) {
+        if (at < 0 && *n < cap) arr[(*n)++] = id;
+    } else if (at >= 0) {
+        arr[at] = arr[--(*n)];
+    }
+}
+static int idset_has(const uint32_t *arr, int n, uint32_t id) {
+    for (int i = 0; i < n; i++)
+        if (arr[i] == id) return 1;
+    return 0;
+}
+static void fme_ttw_util_reset(void) {
+    n_no_combat = 0;
+    n_no_interact = 0;
+    n_script_waits = 0;
+    n_no_cannibal = 0;
+    fme_music_paused = 0;
+}
+static int c_getcombatdisabled(const FMECall *c, double *r) {
+    if (c->this_obj >= 0x10000u && idset_has(no_combat_refs, n_no_combat, FORM_ID(c->this_obj))) *r = 1;
+    return 1;
+}
+static int c_setcombatdisabled(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t target = (HAS(1) && a[1].u >= 0x10000u) ? a[1].u : c->this_obj;
+    if (target >= 0x10000u) idset_update(no_combat_refs, &n_no_combat, 64, FORM_ID(target), a[0].u != 0);
+    *r = 1;
+    return 1;
+}
+static int c_setinteractiondisabled(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t target = (HAS(1) && a[1].u >= 0x10000u) ? a[1].u : c->this_obj;
+    if (target >= 0x10000u) idset_update(no_interact_ids, &n_no_interact, 64, FORM_ID(target), a[0].u != 0);
+    *r = 1;
+    return 1;
+}
+static int c_scriptwait(const FMECall *c, double *r) {
+    ARGS(1);
+    int count = (int)a[0].u;
+    int at = -1;
+    for (int i = 0; i < n_script_waits; i++)
+        if (script_waits[i].script == c->script && script_waits[i].locals == c->locals) {
+            at = i;
+            break;
+        }
+    if (at >= 0) {
+        if (--script_waits[at].rem <= 0) script_waits[at] = script_waits[--n_script_waits];
+    } else if (count > 0 && n_script_waits < 32) {
+        script_waits[n_script_waits++] = (typeof(script_waits[0])){c->script, c->locals, count};
+    }
+    *r = 1;
+    return 1;
+}
+static int c_donnerreedkuruparty(const FMECall *c, double *r) {
+    ARGS(1);
+    if (c->this_obj >= 0x10000u) idset_update(no_cannibal_refs, &n_no_cannibal, 64, FORM_ID(c->this_obj), a[0].u != 0);
+    *r = 1;
+    return 1;
+}
+
+// ---- Tale of Two Wastelands (Phase 4: optional patches, unique items, Rock-It Launcher) ----
+static struct {
+    char name[64];
+    int val;
+} opt_patches[128];
+static int n_opt_patches, opt_patches_loaded;
+
+static int opt_patch_find(const char *name) {
+    for (int i = 0; i < n_opt_patches; i++)
+        if (!strcasecmp(opt_patches[i].name, name)) return i;
+    return -1;
+}
+static void opt_patch_set_raw(const char *name, int val) {
+    if (!name || !name[0]) return;
+    int i = opt_patch_find(name);
+    if (i < 0) {
+        if (n_opt_patches >= 128) return;
+        i = n_opt_patches++;
+        snprintf(opt_patches[i].name, sizeof opt_patches[i].name, "%s", name);
+    }
+    opt_patches[i].val = val;
+}
+static void opt_patches_init(void) {
+    if (opt_patches_loaded) return;
+    opt_patches_loaded = 1;
+    static const char *const defaults[] = {
+        "bEnableFO3Repair",    "uNPCPerks",         "bIgnoreDTDRFix",    "bProjImpactDmgFix",
+        "bGameDaysPassedFix",  "bHardcoreNeedsFix", "bNoFailedScriptLocks", "bDoublePrecision",
+        "bVoiceModulationFix", "bCreatureSpreadFix", "bEnableBigGuns",   "bLocalizedDTDR",
+        "bQttSelect",          "bEnableMines",
+    };
+    for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
+        opt_patch_set_raw(defaults[i], 0);
+    if (rt_game_dir[0]) {
+        char p[1500];
+        snprintf(p, sizeof p, "%s/Data/NVSE/Plugins/jip_ln_nvse.ini", rt_game_dir);
+        FILE *f = fopen(p, "r");
+        if (f) {
+            char line[512];
+            int in_patches = 0;
+            while (fgets(line, sizeof line, f)) {
+                line[strcspn(line, "\r\n")] = 0;
+                char *t = line + strspn(line, " \t");
+                if (!*t || *t == ';' || *t == '#') continue;
+                if (*t == '[') {
+                    char *e = strchr(t, ']');
+                    in_patches = e && (size_t)(e - t - 1) == 7 && !strncasecmp(t + 1, "Patches", 7);
+                    continue;
+                }
+                if (!in_patches) continue;
+                char *eq = strchr(t, '=');
+                if (!eq) continue;
+                *eq = 0;
+                char *ke = eq;
+                while (ke > t && (ke[-1] == ' ' || ke[-1] == '\t'))
+                    *--ke = 0;
+                char *v = eq + 1;
+                v += strspn(v, " \t");
+                if (*t && *v) opt_patch_set_raw(t, (int)strtol(v, NULL, 0));
+            }
+            fclose(f);
+        }
+    }
+}
+static int c_getoptionalpatch(const FMECall *c, double *r) {
+    ARGS(1);
+    opt_patches_init();
+    int i = opt_patch_find(a[0].s);
+    *r = i >= 0 ? opt_patches[i].val : 0;
+    return 1;
+}
+static int c_setoptionalpatch(const FMECall *c, double *r) {
+    ARGS(2);
+    opt_patches_init();
+    if (a[0].s[0]) {
+        opt_patch_set_raw(a[0].s, (int)a[1].u);
+        *r = 1;
+    }
+    return 1;
+}
+
+static uint32_t unique_items[512];
+static int n_unique_items;
+int fme_is_item_unique(uint32_t form_id) {
+    return idset_has(unique_items, n_unique_items, form_id);
+}
+static int c_toggleitemunique(const FMECall *c, double *r) {
+    ARGS(2);
+    if (a[0].u < 0x10000u) return 1;
+    int add = a[1].u != 0;
+    if (rds8(a[0].u + 4) == 85) {
+        for (uint32_t m = a[0].u + 0x18u; m; m = rds32(m + 4)) {
+            uint32_t item = rds32(m);
+            if (item >= 0x10000u) idset_update(unique_items, &n_unique_items, 512, FORM_ID(item), add);
+        }
+    } else {
+        idset_update(unique_items, &n_unique_items, 512, FORM_ID(a[0].u), add);
+    }
+    *r = 1;
+    return 1;
+}
+
+static uint32_t rock_it_launcher_id;
+uint32_t fme_rock_it_launcher_id(void) {
+    return rock_it_launcher_id;
+}
+static int c_initrockitlauncher(const FMECall *c, double *r) {
+    ARGS(1);
+    if (a[0].u >= 0x10000u && rds8(a[0].u + 4) == 40) {
+        rock_it_launcher_id = FORM_ID(a[0].u);
+        *r = 1;
+    }
+    return 1;
+}
+
+// Fast O(1) DataHandler::LookupTopicFromTopicInfo (0x61a310): avoids O(N^2) dialogue scan on large load orders (TTW).
+typedef struct {
+    uint32_t info;
+    uint32_t topic;
+} TopicInfoEntry;
+static TopicInfoEntry *topic_map;
+static uint32_t topic_map_cap, topic_map_used;
+static pthread_mutex_t topic_map_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t topic_hash(uint32_t k) {
+    k ^= k >> 16;
+    k *= 0x7feb352du;
+    k ^= k >> 15;
+    k *= 0x846ca68bu;
+    k ^= k >> 16;
+    return k;
+}
+static void topic_map_grow(uint32_t new_cap) {
+    TopicInfoEntry *nt = calloc(new_cap, sizeof *nt);
+    if (!nt) return;
+    uint32_t mask = new_cap - 1u;
+    for (uint32_t i = 0; i < topic_map_cap; i++) {
+        if (!topic_map[i].info) continue;
+        uint32_t idx = topic_hash(topic_map[i].info) & mask;
+        while (nt[idx].info)
+            idx = (idx + 1u) & mask;
+        nt[idx] = topic_map[i];
+    }
+    free(topic_map);
+    topic_map = nt;
+    topic_map_cap = new_cap;
+}
+static void topic_map_put(uint32_t info, uint32_t topic) {
+    if (info < 0x10000u) return;
+    pthread_mutex_lock(&topic_map_mu);
+    if (!topic_map) topic_map_grow(262144u);
+    else if ((uint64_t)topic_map_used * 5u >= (uint64_t)topic_map_cap * 3u) topic_map_grow(topic_map_cap * 2u);
+    if (topic_map) {
+        uint32_t mask = topic_map_cap - 1u;
+        uint32_t idx = topic_hash(info) & mask;
+        while (topic_map[idx].info && topic_map[idx].info != info)
+            idx = (idx + 1u) & mask;
+        if (!topic_map[idx].info) {
+            topic_map[idx].info = info;
+            topic_map_used++;
+        }
+        topic_map[idx].topic = topic;
+    }
+    pthread_mutex_unlock(&topic_map_mu);
+}
+void fme_topic_init(uint32_t info) {
+    topic_map_put(info, 0);
+}
+void fme_topic_bind(uint32_t info, uint32_t topic) {
+    if (topic >= 0x10000u) topic_map_put(info, topic);
+}
+int fme_topic_lookup(uint32_t info, uint32_t *out) {
+    if (info < 0x10000u) {
+        *out = 0;
+        return 1;
+    }
+    int found = 0;
+    uint32_t res = 0;
+    pthread_mutex_lock(&topic_map_mu);
+    if (topic_map) {
+        uint32_t mask = topic_map_cap - 1u;
+        uint32_t idx = topic_hash(info) & mask;
+        while (topic_map[idx].info) {
+            if (topic_map[idx].info == info) {
+                res = topic_map[idx].topic;
+                found = 1;
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+    pthread_mutex_unlock(&topic_map_mu);
+    if (found) *out = res;
+    return found;
 }
 
 // name, what it returns (0 number, 1 form, 2 string, 3 array), parameter types (hex: the game's type IDs, +0x80
@@ -3730,6 +4772,65 @@ static const struct {
     {"GetSelectedItemRef", 1, "", c_getselecteditemref},
     {"ShowQuantityMenu", 0, "3d0181", c_showquantitymenu},
     {"HighlightBodyPartAlt", 0, "82", c_highlightbodypartalt},
+    // Tale of Two Wastelands (Phase 1: startup checks)
+    {"GetIsLAA", 0, "", c_getislaa},
+    {"IsDLLLoaded", 0, "0081", c_isdllloaded},
+    // Tale of Two Wastelands (Phase 2: ShowOff, TTW NVSE, JohnnyGuitar, core JIP LN)
+    {"GetActorHasBaseFlag", 0, "0199", c_getactorhasbaseflag},
+    {"SetPCYoung", 0, "01", c_setpcyoung},
+    {"TTW_GetPlugins", 3, "", c_ttw_getplugins},
+    {"TTW_EnableRadioFix", 0, "01", c_ttw_enableradiofix},
+    {"InitExtraMiscStat", 0, "00", c_initextramiscstat},
+    {"GetExtraMiscStat", 0, "00", c_getextramiscstat},
+    {"ModExtraMiscStat", 0, "0001", c_modextramiscstat},
+    {"GetQuestFailed", 0, "0e", c_getquestfailed},
+    {"GetActorValueModifier", 0, "0581", c_getavmod},
+    {"GetFormFromMod", 1, "0000", c_getformfrommod},
+    {"GetKiller", 1, "", c_getkiller},
+    {"GetCurrentAmmo", 1, "", c_getcurrentammo},
+    {"GetCreatureType", 0, "99", c_getcreaturetype},
+    {"GetCellImageSpace", 1, "3d", c_getcellimagespace},
+    {"GetPerkFlag", 0, "2701", c_getperkflag},
+    {"GetPerkEntryCount", 0, "27", c_getperkentrycount},
+    {"GetNthPerkEntryType", 0, "2701", c_getnthperkentrytype},
+    {"GetPlayerPerks", 3, "", c_getplayerperks},
+    {"GetLoadedTypeArray", 3, "0181", c_getloadedtypearray},
+    {"GetTeammates", 3, "", c_getteammates},
+    {"GetDestructionDataNumStages", 0, "3d", c_getdestrnumstages},
+    {"SetObjectEffect", 0, "3dbd", c_setobjecteffect},
+    {"SetExplosionTraitForm", 0, "3d01bd", c_setexplosiontraitform},
+    {"DisableNavMeshAlt", 0, "3d", c_disablenavmeshalt},
+    {"EnableNavMeshAlt", 0, "3d", c_enablenavmeshalt},
+    {"GetItemRefCurrentHealth", 0, "81", c_getitemrefhealth},
+    {"AddItemAlt", 0, "3281828181", fme_jip_additemalt},
+    {"MoveToEditorPosition", 0, "81", c_movetoeditorpos},
+    // Tale of Two Wastelands (Phase 2B: remaining 13 JIP LN utilities)
+    {"IsAnimPlayingEx", 0, "01818181", c_isanimplayingex},
+    {"IsMusicPlaying", 0, "bd", c_ismusicplaying},
+    {"SetMusicState", 0, "01", c_setmusicstate},
+    {"ToggleCraftingMessages", 0, "81", c_togglecraftingmessages},
+    {"AttachAshPileEx", 0, "3d", c_attachashpileex},
+    {"MarkActivatorAshPile", 0, "3d", c_markactivatorashpile},
+    {"SetTerminalUIModel", 0, "3d80", c_setterminalmodel},
+    {"PushObject", 0, "0202020284", c_pushobject},
+    {"GetCombatDisabled", 0, "", c_getcombatdisabled},
+    {"SetCombatDisabled", 0, "0186", c_setcombatdisabled},
+    {"SetInteractionDisabled", 0, "0195", c_setinteractiondisabled},
+    {"ScriptWait", 0, "01", c_scriptwait},
+    {"DonnerReedKuruParty", 0, "01", c_donnerreedkuruparty},
+    // Tale of Two Wastelands (Phase 3: JIP LN event handlers + GetProjectileRefImpactRef)
+    {"SetOnMenuOpenEventHandler", 0, "3d0181", c_onmenuopen},
+    {"SetOnMenuCloseEventHandler", 0, "3d0181", c_onmenuclose},
+    {"SetOnProjectileImpactEventHandler", 0, "3d013d", c_onprojimpact},
+    {"GetProjectileRefImpactRef", 1, "", c_projimpactref},
+    {"SetOnCraftingEventHandler", 0, "3d01", c_oncrafting},
+    {"SetOnLocationDiscoverEventHandler", 0, "3d01", c_onlocdiscover},
+    {"SetOnUseAidItemEventHandler", 0, "3d013d", c_onuseaid},
+    // Tale of Two Wastelands (Phase 4: optional patches, unique items, Rock-It Launcher)
+    {"GetOptionalPatch", 0, "00", c_getoptionalpatch},
+    {"SetOptionalPatch", 0, "0001", c_setoptionalpatch},
+    {"ToggleItemUnique", 0, "3d01", c_toggleitemunique},
+    {"InitRockItLauncher", 0, "03", c_initrockitlauncher},
 };
 static uint8_t ret_of[0x8000];
 int fme_knvse_ret_type(uint16_t op);   // fme_knvse.c

@@ -226,3 +226,21 @@ a41165 { int fme_knvse_add_post(uint32_t, uint32_t, uint32_t, float, int); uint3
 8badee { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_jam_fired(uint32_t, uint32_t); fme_knvse_jam_fired(rd32(R_ebp + 0xffffff8cu), rd32(R_ebp + 0xffffff60u)); c->esp = e_; }
 4994f6 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_knvse_stop_intercept(uint32_t, uint32_t); int k_ = fme_knvse_stop_intercept(R_ecx, rd32(R_ebp + 8)); c->esp = e_; c->ebp = b_; if (k_) { R_eax = 0; goto L_49979c; } }
 8885c9 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_actor_update(uint32_t); fme_knvse_actor_update(rd32(R_ebp + 0xfffffff8u)); c->esp = e_; c->ebp = b_; }
+# ArchiveManager::OpenArchive (0xaf4f82): JIP LN .override BSAs prepend to the head of the archive list (fme_jip.c)
+af4f82 { int fme_bsa_is_override(uint32_t); if (fme_bsa_is_override(rd32(R_ebp + 8))) { wr8(R_ebp - 0x22du, 0); goto L_af51a1; } }
+# RecipeMenu QueueUIMessage (0x7289e5..0x7289ea): JIP LN ToggleCraftingMessages (fme_jip.c)
+7289e5 { void fme_craft_msg_begin(void); fme_craft_msg_begin(); }
+7289ea { void fme_craft_msg_end(void); fme_craft_msg_end(); }
+# Terminal UI model load (0x7fef1e): JIP LN SetTerminalUIModel (fme_jip.c)
+7fef1e { void fme_terminal_model_hook(void); fme_terminal_model_hook(); }
+# JIP LN Phase 3 event handlers (fme_jip.c): MenuOpen, MenuClose, ProjectileImpact, Crafting, LocationDiscover, UseAidItem
+7079a8 { if (R_eax) { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_ev_menu_open(CPU *, uint32_t); fme_ev_menu_open(c, rd32(R_ebp + 8)); c->esp = e_; c->ebp = b_; } }
+a1d97c { uint32_t m_ = rd32(R_ebp + 0xfffffff0u); if (m_ >= 0x10000u) { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_ev_menu_close(CPU *, uint32_t); fme_ev_menu_close(c, rd32(m_ + 0x20u)); c->esp = e_; c->ebp = b_; } }
+9c20bf { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_ev_proj_impact(CPU *, uint32_t); fme_ev_proj_impact(c, rd32(R_ebp + 0xffffffa8u)); c->esp = e_; c->ebp = b_; }
+7289b5 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_ev_crafting(CPU *, uint32_t, int32_t); fme_ev_crafting(c, rd32(R_ebp + 0xffffffe0u), (int32_t)rd32(R_ebp + 0xffffffecu) * (int32_t)rd32(R_ebp + 8)); c->esp = e_; c->ebp = b_; }
+77952f { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_ev_loc_discover(CPU *, uint32_t); fme_ev_loc_discover(c, rd32(R_ebp + 0xffffff6cu)); c->esp = e_; c->ebp = b_; }
+8c1f80 void fme_ev_use_aid(CPU *); fme_ev_use_aid(c);
+# Fast O(1) DataHandler::LookupTopicFromTopicInfo for large dialogue load orders like TTW (fme_jip.c)
+61cd16 { void fme_topic_init(uint32_t); fme_topic_init(rd32(R_ebp + 0xffffffe8u)); }
+619820 { if (rd32(R_esp + 4)) { void fme_topic_bind(uint32_t, uint32_t); fme_topic_bind(rd32(R_esp + 8), R_ecx); } }
+61a310 { uint32_t t_; int fme_topic_lookup(uint32_t, uint32_t *); if (fme_topic_lookup(rd32(R_esp + 4), &t_)) { R_eax = t_; R_esp += 4; return; } }

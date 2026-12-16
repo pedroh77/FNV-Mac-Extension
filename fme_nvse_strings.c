@@ -539,7 +539,15 @@ static int c_bipediconpath(const FMECall *c, double *r) {
 static const struct {
     const char *name;
     double version;
-} native_plugins[] = {{"JIP LN NVSE", 57.3}, {"JohnnyGuitarNVSE", 528}, {"kNVSE", 46}};
+} native_plugins[] = {
+    {"JIP LN NVSE", 57.3},
+    {"JIP NVSE Plugin", 57.3},
+    {"JohnnyGuitarNVSE", 528},
+    {"kNVSE", 46},
+    {"ShowOffNVSE Plugin", 180},
+    {"ttw_nvse", 3.4},
+    {"lStewieAl's Tweaks", 941},
+};
 static int plugin_index(const char *s) {
     for (int i = 0; i < (int)(sizeof native_plugins / sizeof native_plugins[0]); i++)
         if (!strcasecmp(s, native_plugins[i].name)) return i;

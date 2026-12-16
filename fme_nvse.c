@@ -6,7 +6,7 @@
 // compiled for NVSE (mods ship them compiled) find their commands where they expect them. The commands implemented
 // here run natively; the rest are inert for now (they succeed and return 0; each logs once when first used).
 // GetNVSEVersion reports 6, as xNVSE 6 does on Windows; FME_NVSE_VERSION sets another value (0: mods that check for
-// NVSE see it missing). GetNVSERevision and GetNVSEBeta still report 0 (not looked at on Windows).
+// NVSE see it missing). GetNVSERevision / GetNVSEBeta report 4 / 9 (6.4.9, matching GetNVSEVersionFull), or 0 when 0.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +51,16 @@ static int c_version(const FMECall *c, double *r) {
     (void)c;
     *r = nvse_version();
     if (fx->is_console()) fx->console_print("NVSE version: %d", (int)*r);
+    return 1;
+}
+static int c_revision(const FMECall *c, double *r) {
+    (void)c;
+    *r = nvse_version() ? 4 : 0;
+    return 1;
+}
+static int c_beta(const FMECall *c, double *r) {
+    (void)c;
+    *r = nvse_version() ? 9 : 0;
     return 1;
 }
 static int c_zero(const FMECall *c, double *r) {
@@ -351,8 +361,8 @@ static const struct {
     FMEExecute fn;
 } impl[] = {
     {"GetNVSEVersion", c_version},
-    {"GetNVSERevision", c_zero},
-    {"GetNVSEBeta", c_zero},
+    {"GetNVSERevision", c_revision},
+    {"GetNVSEBeta", c_beta},
     {"Exp", c_exp},
     {"Log10", c_log10},
     {"Floor", c_floor},

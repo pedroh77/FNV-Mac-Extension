@@ -1403,6 +1403,45 @@ int fme_jip_removemeiralt(const FMECall *c, double *r) {
     v->owner = 0;
     return 1;
 }
+// AddItemAlt item [count=1] [condition=100] [equipItem=0] [noMessage=1] (JIP): adds an item or every item in a
+// form list to a container/actor, optionally setting condition (0..100%), equipping, and suppressing UI messages.
+static void add_item_alt_one(uint32_t owner, uint32_t item, int count, float cond_frac, int equip) {
+    if (!item || count <= 0) return;
+    float hf = fme_component(item, "TESHealthForm") ? cond_frac : -1.0f;
+    token_add(owner, item, count, hf, 0, 0);
+    if (equip && jip_is_actor(owner)) {
+        uint32_t eq[6] = {item, 1, 0, 1, 0, 1};
+        fx->call_this(0x0088c650u, owner, 6, eq);   // Actor::EquipItem
+    }
+}
+int fme_jip_additemalt(const FMECall *c, double *r) {
+    extern int fme_mute_ui;
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[5] = {{0}};
+    uint32_t owner = c->this_obj;
+    if (!fx->extract_args(c, a, 5) || !is_ref(owner) || !a[0].u) return 1;
+    int count = a[1].type != FME_PARAM_ABSENT ? (int)a[1].u : 1;
+    float cond = a[2].type != FME_PARAM_ABSENT ? a[2].f : 100.0f;
+    if (cond < 0.0f) cond = 0.0f;
+    if (cond > 100.0f) cond = 100.0f;
+    float cond_frac = cond / 100.0f;
+    int equip = a[3].type != FME_PARAM_ABSENT && a[3].u != 0;
+    int silent = a[4].type != FME_PARAM_ABSENT ? (a[4].u != 0) : 1;
+    int prev_mute = fme_mute_ui;
+    if (silent) fme_mute_ui = 1;
+    if (FORM_TYPE(a[0].u) == FT_FLST_) {
+        for (uint32_t node = a[0].u + 0x18; node; node = rds32(node + 4)) {
+            uint32_t it = rds32(node);
+            if (it) add_item_alt_one(owner, it, count, cond_frac, equip);
+        }
+    } else {
+        add_item_alt_one(owner, a[0].u, count, cond_frac, equip);
+    }
+    fme_mute_ui = prev_mute;
+    *r = 1;
+    return 1;
+}
 // MoveToContainer container [clearOwner] on an item lying in the world: picked up into the container. JIP then
 // deletes a reference the game made at run time; here the game's own pick-up handling is left to do that.
 int fme_jip_movetocontainer(const FMECall *c, double *r) {
