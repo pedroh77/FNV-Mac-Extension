@@ -165,7 +165,7 @@ static uint32_t weapon_of(uint32_t actor) {
     uint32_t wi = weapon_info(actor);
     return wi ? rds32(wi + 8) : 0;
 }
-static uint8_t weapon_mod_flags(uint32_t actor) {
+uint8_t fme_weapon_mod_flags(uint32_t actor) {
     uint32_t wi = weapon_info(actor), list = wi ? rds32(wi) : 0;
     for (uint32_t n = list; n; n = rds32(n + 4)) {   // the entry's extra data lists
         uint32_t xl = rds32(n);
@@ -1120,7 +1120,7 @@ static int set_condition(int si, uint32_t actor) {
 static const KFile *from_set(int si, uint32_t ad, uint32_t actor, int group, const char *vanilla_file, int fp, int kind) {
     Set *s = &sets[si];
     if (!s->enabled || s->fp != fp || !s->nf) return NULL;
-    uint8_t mf = weapon_mod_flags(actor);
+    uint8_t mf = fme_weapon_mod_flags(actor);
     int cand[256], nc = 0, cond_hit = 0;
     for (int pass = 0; pass < 2 && !nc; pass++)   // conditional subfolders first, then the set's own files
         for (int i = 0; i < s->nf && nc < 256; i++) {
@@ -6757,4 +6757,59 @@ static int c_setanimadditiveinterpsweightmult(const FMECall *c, double *r) {
     pthread_mutex_unlock(&add_lock);
     *r = ad_ != NULL;
     return 1;
+}
+
+// Reuse the animation override parser for ShowOff's JSON Pointer lookups.
+static Val json_value(J *j, uint8_t mod) {
+    if (j->t == 3) return (Val){.type = V_STR, .s = j->s};
+    if (j->t < 4) return (Val){.type = V_NUM, .n = j->n};
+    uint32_t id = fme_arr_new(j->t == 4 ? ARR_ARRAY : ARR_STRINGMAP, mod);
+    for (int i = 0; i < j->nkid; i++) {
+        Val v = json_value(&j->kid[i], mod);
+        if (j->t == 4) fme_arr_push(id, &v);
+        else fme_arr_set(id, &(Val){.type = V_STR, .s = j->keys[i]}, &v);
+    }
+    return (Val){.type = V_ARR, .arr = id};
+}
+Val fme_json_pointer(const char *path, const char *pointer, uint8_t mod) {
+    Val result = {.type = V_NUM};
+    char rel[1024], full[2200];
+    if (strlen(path) >= sizeof rel || strstr(path, "..") || (*pointer && *pointer != '/')) return result;
+    strcpy(rel, path);
+    for (char *p = rel; *p; p++) if (*p == '\\') *p = '/';
+    if (strncasecmp(rel, "Data/", 5) || !find_ci(rel, full, sizeof full)) return result;
+    struct stat st;
+    if (stat(full, &st) || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) return result;
+    char *text = read_file(full);
+    if (!text) return result;
+    const char *p = text;
+    J root;
+    if (jparse(&p, &root, 0)) {
+        J *node = &root;
+        while (node && *pointer) {
+            char key[512];
+            size_t n = 0;
+            pointer++;
+            while (*pointer && *pointer != '/' && n + 1 < sizeof key) {
+                if (*pointer == '~' && (pointer[1] == '0' || pointer[1] == '1')) {
+                    key[n++] = pointer[1] == '1' ? '/' : '~';
+                    pointer += 2;
+                } else key[n++] = *pointer++;
+            }
+            if (*pointer && *pointer != '/') { node = NULL; break; }
+            key[n] = 0;
+            if (node->t == 4) {
+                char *end;
+                long idx = strtol(key, &end, 10);
+                node = n && !*end && idx >= 0 && idx < node->nkid ? &node->kid[idx] : NULL;
+            } else node = jget(node, key);
+        }
+        if (node) {
+            result = json_value(node, mod);
+            if (result.type == V_STR) result.s = strdup(result.s);
+        }
+    }
+    jfree(&root);
+    free(text);
+    return result;
 }

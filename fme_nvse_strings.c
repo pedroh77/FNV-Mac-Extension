@@ -11,6 +11,9 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#ifdef MACBETH_HOST
+#include <sys/resource.h>
+#endif
 #include "rt32.h"
 #include "fme.h"
 
@@ -548,18 +551,37 @@ static const struct {
     {"ttw_nvse", 3.4},
     {"lStewieAl's Tweaks", 941},
 };
-static int plugin_index(const char *s) {
-    for (int i = 0; i < (int)(sizeof native_plugins / sizeof native_plugins[0]); i++)
-        if (!strcasecmp(s, native_plugins[i].name)) return i;
+// Native substitutes have no Windows release number. Report presence (0)
+// only when the corresponding service is available. A versioned request
+// must still fail unless we implement the versioned interface.
+double fme_plugin_version(const char *name) {
+    for (size_t i = 0; i < sizeof native_plugins / sizeof native_plugins[0]; i++)
+        if (!strcasecmp(native_plugins[i].name, name)) return native_plugins[i].version;
+#ifdef MACBETH_HOST
+    extern int rt_fallout_tickfix_active(void);
+    extern int host_fault_logger_active(void);
+    if (!strcasecmp(name, "NVTF"))
+        return rt_fallout_tickfix_active() ? 0 : -1;
+    if (!strcasecmp(name, "CrashLogger"))
+        return host_fault_logger_active() ? 0 : -1;
+    if (!strcasecmp(name, "MLF")) {
+        struct rlimit limit;
+        return getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur >= 4096 ? 0 : -1;
+    }
+    if (!strcasecmp(name, "Improved Console")) return 0; // typed query results in exec_tramp
+    if (!strcasecmp(name, "UI Organizer Plugin")) {
+        extern int fme_ui_prefabs_active(void);
+        return fme_ui_prefabs_active() ? 230 : -1; // public/private prefab interface
+    }
+#endif
     return -1;
 }
 static int c_isplugininstalled(const FMECall *c, double *r) {
-    A(1) *r = plugin_index(a[0].s) >= 0;
+    A(1) *r = fme_plugin_version(a[0].s) >= 0;
     return 1;
 }
 static int c_getpluginversion(const FMECall *c, double *r) {
-    A(1) int i = plugin_index(a[0].s);
-    *r = i >= 0 ? native_plugins[i].version : -1;
+    A(1) *r = fme_plugin_version(a[0].s);
     return 1;
 }
 static int c_nthmodname(const FMECall *c, double *r) {
@@ -751,6 +773,7 @@ static int c_messageex(const FMECall *c, double *r) {
 }
 static int c_messageboxex(const FMECall *c, double *r) {
     FMT(21);
+    if (getenv("FME_ECHO_LOG")) fx->log("MessageBoxEx: %s", text);
     fme_message_box(text);
     return 1;
 }
@@ -849,6 +872,11 @@ static int c_scopemodelpath(const FMECall *c, double *r) {
     A(1) uint32_t m = scope_model(c, a[0].u);
     const char *s = m ? gp(rds32(m + 4)) : NULL;
     return ret_str(c, r, s ? s : "");
+}
+int fme_remove_scope_path(const FMECall *c, double *r) {
+    A(1) uint32_t m = scope_model(c, a[0].u);
+    if (m) { path_set(m + 4, ""); *r = 1; }
+    return 1;
 }
 static int c_setscopemodelpath(const FMECall *c, double *r) {
     A(2) uint32_t m = scope_model(c, a[1].u);

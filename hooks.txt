@@ -244,3 +244,44 @@ a1d97c { uint32_t m_ = rd32(R_ebp + 0xfffffff0u); if (m_ >= 0x10000u) { uint32_t
 61cd16 { void fme_topic_init(uint32_t); fme_topic_init(rd32(R_ebp + 0xffffffe8u)); }
 619820 { if (rd32(R_esp + 4)) { void fme_topic_bind(uint32_t, uint32_t); fme_topic_bind(rd32(R_esp + 8), R_ecx); } }
 61a310 { uint32_t t_; int fme_topic_lookup(uint32_t, uint32_t *); if (fme_topic_lookup(rd32(R_esp + 4), &t_)) { R_eax = t_; R_esp += 4; return; } }
+
+# VNV event sources. Only enqueue IDs and scalar values here. Run scripts on the game thread.
+60ca78 void fme_quest_event(uint32_t,int); fme_quest_event(rd32(R_esp),1);
+60ca1f void fme_quest_event(uint32_t,int); if (!rd8(R_ebp+8)) fme_quest_event(R_ecx,0);
+5d4e5b void fme_perk_event(uint32_t,uint32_t,int); fme_perk_event(R_ecx,rd32(R_esp),rd8(R_esp+4));
+7865bd void fme_perk_event(uint32_t,uint32_t,int); fme_perk_event(R_ecx,rd32(R_esp),rd8(R_esp+4));
+7e772d void fme_perk_event(uint32_t,uint32_t,int); fme_perk_event(R_ecx,rd32(R_esp),rd8(R_esp+4));
+5d4f89 void fme_perk_event(uint32_t,uint32_t,int); fme_perk_event(R_ecx,rd32(R_esp),-1);
+66ee58 void fme_av_event(uint32_t); fme_av_event(R_ebp);
+8a7551 void fme_action_event(uint32_t,uint32_t); fme_action_event(rd32(R_ebp-0x10),rd32(R_ebp+8));
+494e19 void fme_group_event(uint32_t,uint32_t); fme_group_event(R_eax,rd16(R_ebp+0xc));
+c7c151 void fme_ragdoll_event(uint32_t); fme_ragdoll_event(R_ecx);
+881d30 void fme_process_event(uint32_t,int); fme_process_event(R_ecx,0);
+882b90 void fme_process_event(uint32_t,int); fme_process_event(R_ecx,3);
+883240 void fme_process_event(uint32_t,int); fme_process_event(R_ecx,2);
+883800 void fme_process_event(uint32_t,int); fme_process_event(R_ecx,1);
+
+# VNV Extended. RunResultScript (begin), accepted stage transition, player note added.
+61f184 { if (!rd32(R_ebp + 8)) { void fme_vnv_dialog(uint32_t, uint32_t); fme_vnv_dialog(rd32(R_ebp - 12), rd32(R_ebp + 12)); } }
+60f4d4 { void fme_vnv_stage(uint32_t, uint32_t); fme_vnv_stage(rd32(R_ebp + 8), rd32(R_ebp - 12)); }
+966af9 { void fme_vnv_note(uint32_t); fme_vnv_note(rd32(R_ebp + 8)); }
+# TESDescription::Get, ShowMessage and tutorial display. Use the normal success epilogues.
+482e90 { uint32_t fme_description_text(uint32_t); uint32_t t_ = fme_description_text(R_ecx); if (t_) { R_eax = t_; R_esp += 12; return; } }
+5b46aa { int fme_message_disabled(uint32_t); if (fme_message_disabled(rd32(R_ebp - 0x44))) { R_eax = 1; goto L_5b4930; } }
+7e88b6 { int fme_message_disabled(uint32_t); if (fme_message_disabled(rd32(R_ebp + 8))) { R_eax = 1; goto L_7e8d48; } }
+# Companion wheel and pause menu HandleClick, and the settings apply call.
+7552e0 { void fme_vnv_click(uint32_t, uint32_t, uint32_t); fme_vnv_click(R_ecx, rd32(R_esp + 4), rd32(R_esp + 8)); }
+7ce9b0 { void fme_vnv_click(uint32_t, uint32_t, uint32_t); fme_vnv_click(R_ecx, rd32(R_esp + 4), rd32(R_esp + 8)); }
+7d6d73 { void fme_vnv_settings(void); fme_vnv_settings(); }
+# RecipeMenu ingredient scan starts with the maximum craftable quantity.
+727979 { void fme_recipe_quantity(void); fme_recipe_quantity(); }
+# Apply the configured first-person near plane to the viewmodel frustum only.
+8752f2 { void fme_viewmodel_frustum(uint32_t, uint32_t); fme_viewmodel_frustum(R_ecx, rd32(R_esp)); }
+# FME source scripts can exceed the 16 KiB editor limit. Raise both the
+# allocation and the matching append guard, keeping 16-bit offsets valid.
+5ae518 { extern int fme_source_compile; if (fme_source_compile) wr32(R_esp, 0x10000); }
+5b0f7d { extern int fme_source_compile; if (fme_source_compile && R_eax < 0x10000) goto L_5b0fb4; }
+8752f7 { void fme_restore_frustum(void); fme_restore_frustum(); }
+# Allocate FontManager with slots 10..89 after the engine's nine words.
+a167f0 { wr32(R_esp, 0x164); }
+a1682e { void fme_extend_fonts(uint32_t); fme_extend_fonts(R_ecx); }

@@ -416,9 +416,11 @@ static FMEExecute impl_lookup(const char *name) {
     return NULL;
 }
 int fme_knvse_is_expr(uint16_t op);   // fme_knvse.c
+static uint8_t plugin_expr[UINT16_MAX + 1];
 int fme_nvse_kind(uint16_t op) {
     for (int i = 0; i < NVSE_NCMDS; i++)
         if (nvse_cmds[i].op == op) return nvse_cmds[i].kind;
+    if (plugin_expr[op]) return 1;
     return fme_knvse_is_expr(op) ? 1 : 0;   // a plugin command whose arguments are expressions
 }
 int fme_nvse_kind_of(const char *name) {
@@ -493,6 +495,18 @@ static void reset_missing(void) {
     remove(p);
 }
 static int c_plugin_stub(const FMECall *c, double *r);
+// Known signatures let scripts compile conditional effects even without a
+// secondary renderer. Calls still use the missing-command reporter, and
+// availability checks must not count these as native implementations.
+static const struct { const char *name; const char *params; } optional_effects[] = {
+    {"AttachExtraCamera", "00018081"},
+    {"ProjectExtraCamera", "000002818181"},
+};
+const char *fme_optional_signature(const char *name) {
+    for (size_t i = 0; i < sizeof optional_effects / sizeof *optional_effects; i++)
+        if (!strcasecmp(name, optional_effects[i].name)) return optional_effects[i].params;
+    return NULL;
+}
 static int plugin_native;
 static void add_plugin_stub(uint16_t op, const char *name, const char *owner) {
     (void)owner;
@@ -501,7 +515,16 @@ static void add_plugin_stub(uint16_t op, const char *name, const char *owner) {
     int fme_plugin_impl(const char *, uint16_t, FMECommand *, FMEParam *);
     int impl = fme_plugin_impl(name, op, &cmd, p);
     if (impl) plugin_native++;
-    if (!impl) {   // not written yet: a source script using it is refused (the compiler calls a parser only when there are parameters)
+    const char *sig = impl ? NULL : fme_optional_signature(name);
+    if (sig) {
+        cmd.params = p;
+        for (; *sig; sig += 2) {
+            unsigned b;
+            sscanf(sig,"%2x",&b);
+            p[cmd.nparams++] = (FMEParam){"", b & 127, !!(b & 128)};
+        }
+    }
+    if (!impl && !sig) {   // not written yet: a source script using it is refused (the compiler calls a parser only when there are parameters)
         static FMEParam any = {"", 0, 1};
         cmd.nparams = 1;
         cmd.params = &any;
@@ -513,7 +536,14 @@ static void add_plugin_stub(uint16_t op, const char *name, const char *owner) {
     }
     if (!fx->register_command(&cmd)) return;
     uint32_t e = 0x21000000u + 40u * (uint32_t)(op - 0x1000);
+    uint32_t fme_jip_condition(FMEExecute, const char *);
+    uint32_t condition = fme_jip_condition(cmd.execute, name);
+    if (condition) {
+        wrs32(e + 0x20, condition);
+        wrs32(e + 0x24, 1);
+    }
     if (impl == 2) {   // its arguments are NVSE expressions (a plugin's Cmd_Expression_Plugin_Parse)
+        plugin_expr[op] = 1;
         uint32_t fme_expr_parser(uint16_t op);
         wrs32(e + 0x1c, fme_expr_parser(op));
         uint32_t p1 = gcalloc(1, 12);   // one parameter, so the game's compiler hands it its arguments
@@ -561,6 +591,12 @@ void fme_nvse_init(void) {
         FMEExecute run = fn ? fn : !strcmp(d->name, "DecompileScript") ? c_decompile_refused : c_stub;
         FMECommand cmd = {d->name, d->alias, "", d->ref, np, p, run, d->op};
         if (fx->register_command(&cmd)) {
+            if (d->op == 0x15c3) { // GetPerkRank also appears in perk entry conditions.
+                uint32_t fme_jip_condition(FMEExecute, const char *);
+                uint32_t entry = 0x21000000u + 40u * (d->op - 0x1000);
+                wrs32(entry + 0x20, fme_jip_condition(run, d->name));
+                wrs32(entry + 0x24, 1);
+            }
             n++;
             if (fn)
                 native++;

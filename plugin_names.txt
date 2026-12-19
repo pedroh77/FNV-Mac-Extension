@@ -1609,6 +1609,8 @@ PN_SetExplosionForce
 PN_ListClear
 PN_GetConditionDamagePenalty
 PN_SetConditionDamagePenalty
+#Stewie Tweaks	2139
+StewVal
 #ShowOff NVSE	3c93
 ModNumericGameSetting
 ModNumericINISetting
@@ -1825,6 +1827,8 @@ ToANSIChar
 GetWorldOffsetPosArray
 BaseCopyFaceGenFrom
 GetSpellUsageNumEx
+@3def
+GetOutgoingWeather
 #TTW NVSE	3800
 TTW_ShowGeneProjector
 @3806

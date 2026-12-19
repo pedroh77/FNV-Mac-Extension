@@ -99,6 +99,9 @@ static void placeholder(CPU *c) {
     c->eax = 1;
 }   // an unassigned opcode: does nothing, succeeds
 
+static unsigned con_lines;
+static int api_is_console(void);
+static void print_query_result(uint16_t op, double result);
 static double last_result;
 static uint16_t last_op;
 static unsigned last_calls;   // the last FME command run: for the autorun's @t
@@ -108,7 +111,12 @@ static void exec_tramp(CPU *c, uintptr_t ctx) {
     uint32_t res = ARG(6);
     double r = 0;
     if (res) r = rdsd(res);
+    unsigned before = con_lines;
     int ok = cmd->fn(&call, &r);
+    // Console-only fallback for queries with no native output. Never echo a
+    // nested expression twice or send script results to the console in game.
+    if (ok && res && before == con_lines && cmd->op >= 0x1400 && cmd->op < FME_OWN_BASE &&
+        api_is_console()) print_query_result(cmd->op, r);
     if (res) wrsd(res, r);
     // The game remembers the last reference variable it resolved (per thread: script, index and variables at
     // +0x288 / +0x280 / +0x284 of the thread's block, the entry at +0x27c) and gives that entry again without looking
@@ -382,6 +390,25 @@ static int api_is_console(void) {
     return rds8(block + FNV_TLS_ECHO) != 0;
 }
 
+static void print_query_result(uint16_t op, double result) {
+    int fme_nvse_ret_type(uint16_t);
+    const char *fme_str_get(uint32_t);
+    uint32_t addr = rds32(entry(op) + E_NAME);
+    if (!addr) return;
+    const char *name = gp(addr);
+    if (strncasecmp(name, "Get", 3) && strncasecmp(name, "Is", 2) && strncasecmp(name, "Has", 3)) return;
+    int kind = fme_nvse_ret_type(op);
+    if (kind == 1) {
+        uint32_t id;
+        memcpy(&id, &result, sizeof id);
+        api_console_print("%s >> %08X", name, id);
+    } else if (kind == 2 && result >= 0 && result <= UINT32_MAX) {
+        const char *s = fme_str_get((uint32_t)result);
+        api_console_print("%s >> %s", name, s ? s : "");
+    } else if (kind == 3) api_console_print("%s >> array %.0f", name, result);
+    else api_console_print("%s >> %.9g", name, result);
+}
+
 int fme_console_echo(int set, int value) {   // the exe's bConsoleEcho for this thread
     uint32_t teb = rt_thread()->teb;
     if (!teb) return 0;
@@ -486,7 +513,6 @@ static int echo_log(void) {
     return on;
 }
 static char con_last[1024];
-static unsigned con_lines;
 static int
     script_echo;   // an @script test running: what it prints goes to the log   // the last console line, for the autorun's @t (game commands)
 void fme_console_line(CPU *c) {   // MenuConsole::PrintLine(fmt, va_list)

@@ -322,7 +322,7 @@ static int c_setownerrank(const FMECall *c, double *r) {
     return 1;
 }
 // an actor's rank in a faction: the reference's own faction changes first, else its base's faction list; -1 for none
-static int actor_faction_rank(uint32_t ref, uint32_t faction) {
+int fme_actor_faction_rank(uint32_t ref, uint32_t faction) {
     uint32_t x = xlist_get(ref + 0x44, 0x5e), l = x ? rds32(x + 0xc) : 0;
     for (uint32_t n = l; n; n = rds32(n + 4)) {
         uint32_t d = rds32(n);
@@ -348,7 +348,7 @@ static double owns(uint32_t who, uint32_t thing) {
         rank = (int8_t)xlist_rank(thing + 0x44);
     if (!owner) return 0;
     if (FORM_ID(owner) == FORM_ID(rds32(who + 0x20))) return 1;
-    return FORM_TYPE(owner) == 8 && actor_faction_rank(who, owner) >= rank ? 1 : 0;
+    return FORM_TYPE(owner) == 8 && fme_actor_faction_rank(who, owner) >= rank ? 1 : 0;
 }
 // HasOwnership ref: the calling actor owns the reference. IsOwned actor: the calling reference is owned by the actor.
 static int c_hasownership(const FMECall *c, double *r) {
@@ -984,7 +984,7 @@ static int c_setdoorteleport(const FMECall *c, double *r) {
     return 1;
 }
 // Developer tools that write documentation or dump tables on Windows. Here they do nothing:
-// DumpDocs, DumpCommandWikiDoc, DumpCommandWikiDocs, DumpEventHandlers, ReloadPluginConfig, PrintActiveTile.
+// DumpDocs, DumpCommandWikiDoc, DumpCommandWikiDocs, DumpEventHandlers, PrintActiveTile.
 static int c_dev_noop(const FMECall *c, double *r) {
     (void)c;
     *r = 0;
@@ -996,6 +996,14 @@ static int c_showlevelup(const FMECall *c, double *r) {
     (void)c;
     *r = 0;
     fx->call(0x00784c80u, 0, NULL);
+    return 1;
+}
+static int c_reload_plugin_config(const FMECall *c, double *r) {
+    ARGS;
+    if (!strcasecmp(a[0].s, "itr-nvse")) {
+        int fme_reload_itr(void);
+        *r = fme_reload_itr();
+    }
     return 1;
 }
 // EndVATScam: every queued VATS action is taken back, then VATS is accepted if it was at the limb selection
@@ -1154,7 +1162,7 @@ FMEExecute nvse_game_lookup(const char *name) {
         {"DumpCommandWikiDoc", c_dev_noop},
         {"DumpCommandWikiDocs", c_dev_noop},
         {"DumpEventHandlers", c_dev_noop},
-        {"ReloadPluginConfig", c_dev_noop},
+        {"ReloadPluginConfig", c_reload_plugin_config},
         {"PrintActiveTile", c_dev_noop},
         {"AddSpellNS", c_addspellns},
         {"GetFirstRef", c_getfirstref},

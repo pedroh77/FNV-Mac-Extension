@@ -902,6 +902,77 @@ static void xdel(uint32_t list, uint32_t x) {
     uint32_t a[2] = {x, 1};
     fx->call_this(0x00410020u, list, 2, a);
 }
+// Write through an inventory reference to its backing stack and its per-frame copy.
+static int stack_health(uint32_t list, float hp) {
+    uint32_t h = xget(list, XD_HEALTH);
+    if (!h) {
+        h = refs_new_extra(XD_HEALTH, 0x10, 0x010158e4u);
+        if (!h)
+            return 0;
+        xadd(list, h);
+    }
+    wrsf(h + 12, hp);
+    return 1;
+}
+int fme_item_health(uint32_t ref, float hp, int ratio) {
+    InvRef *v = invref_valid(ref);
+    if (!v)
+        return 0;
+    float base = base_health(v->obj);
+    if (!(base > 0))
+        return 0;
+    if (ratio)
+        hp *= base;
+    if (hp > base)
+        hp = base;
+    if (v->owner && !v->xlist) {
+        // Materialize one stack for an otherwise unmodified inventory item.
+        uint32_t e = inv_entry(v->owner, v->obj, 1);
+        if (!e)
+            return 0;
+        uint32_t head = rds32(e), list = fx->alloc(0x20), node = fx->alloc(8);
+        if (!list || !node)
+            return 0;
+        memset(gp(list), 0, 0x20);
+        wrs32(list, 0x010143e8u);
+        wrs32(node, list);
+        wrs32(node + 4, head);
+        wrs32(e, node);
+        v->xlist = list;
+    }
+    if (v->xlist && !stack_health(v->xlist, hp))
+        return 0;
+    return stack_health(ref + 0x44, hp);
+}
+uint32_t fme_slot_data(uint32_t actor, int slot, float *hp, uint32_t *mods) {
+    SlotQ q = {slot, 0, 0};
+    each_worn(actor, slot_cb, &q);
+    if (!q.obj)
+        return 0;
+    uint32_t h = xget(q.list, XD_HEALTH), m = xget(q.list, XD_MODFLAGS);
+    *hp = h ? rdsf(h + 12) : -1;
+    *mods = m ? rds8(m + 12) : 0;
+    return q.obj;
+}
+int fme_restore_slot(uint32_t actor, uint32_t item, float hp, uint32_t mods, int lock, int silent) {
+    uint32_t entry = inv_entry(actor, item, 0), list = 0;
+    for (uint32_t node = entry ? rds32(entry) : 0; node; node = rds32(node + 4)) {
+        uint32_t l = rds32(node);
+        if (!l)
+            continue;
+        uint32_t h = xget(l, XD_HEALTH), m = xget(l, XD_MODFLAGS);
+        if ((h ? rdsf(h + 12) : -1) == hp && (m ? rds8(m + 12) : 0u) == mods) {
+            list = l;
+            break;
+        }
+    }
+    if (!list && (hp != -1 || mods))
+        return 0;
+    uint32_t q[] = {item, 1, list, 1, lock, !silent};
+    fx->call_this(FNV_ACTOR_EQUIP, actor, 6, q);
+    return 1;
+}
+
 // AddItemHealthPercentOwner: health is a fraction of the item's full health (1 = full, -1 = leave alone)
 static uint32_t token_add(uint32_t owner, uint32_t item, int count, float health, uint32_t own, uint32_t rank) {
     if (!is_ref(owner) || !item) return 0;

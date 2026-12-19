@@ -181,7 +181,7 @@ static Tok next(P *x) {   // reads one token
         char w[64];
         snprintf(w, sizeof w, "%.*s", (int)(len < 63 ? len : 63), p);
         int is0x = w[0] == '0' && (w[1] == 'x' || w[1] == 'X');
-        for (size_t i = 0; i < len && !is0x; i++)
+        for (size_t i = 0; i < len && i < sizeof w - 1 && !is0x; i++)
             if (isalpha((unsigned char)w[i]) && !(i == 1 && (w[1] == 'x' || w[1] == 'X')) &&
                 !((w[i] == 'e' || w[i] == 'E') && 0))
                 hexform = 1;
@@ -281,13 +281,20 @@ static int find_script_var(P *x, uint32_t script, const char *name,
 static uint32_t form_by_name(const char *w) {
     if (!strcasecmp(w, "player") || !strcasecmp(w, "playerref")) return fx->lookup_form(0x14);
     size_t l = strlen(w);
-    int hex = l == 8;
+    // Source files also use unpadded hexadecimal IDs such as ced89.
+    // Prefer an existing editor ID for short, ambiguous names.
+    if (l < 8) {
+        uint32_t id = fme_edid_find(w);
+        if (id) return fx->lookup_form(id);
+    }
+    int hex = l >= 4 && l <= 8;
     for (size_t i = 0; i < l && hex; i++)
         if (!isxdigit((unsigned char)w[i])) hex = 0;
     if (hex) {
         uint32_t f = fx->lookup_form((uint32_t)strtoul(w, NULL, 16));
         if (f) return f;
     }
+    if (l < 8) return 0;
     uint32_t id = fme_edid_find(w);
     return id ? fx->lookup_form(id) : 0;
 }
@@ -319,6 +326,7 @@ static uint16_t ref_index(P *x, uint32_t form,
 }
 int fme_nvse_kind_of(const char *name);
 int fme_plugin_has(const char *name);
+const char *fme_optional_signature(const char *);
 typedef struct {
     uint16_t op;
     uint32_t entry;
@@ -352,7 +360,7 @@ static int find_cmd(const char *name, CmdQ *q) {
             q->np = rds16(q->entry + 0x12);
             q->needs_ref = rds16(q->entry + 0x10) != 0;
             q->unknown =
-                q->op >= 0x1400 && fme_nvse_kind_of(names[i]) < 0 && !fme_plugin_has(names[i]) && q->op < 0x7f00;
+                q->op >= 0x1400 && fme_nvse_kind_of(names[i]) < 0 && !fme_plugin_has(names[i]) && !fme_optional_signature(names[i]) && q->op < 0x7f00;
             return 1;
         }
     return 0;
@@ -450,6 +458,12 @@ static int vanilla_arg(P *x, uint32_t param, const Tok *one, const char *start, 
         if (!f) return 0;
         put8(x, out, 'r');
         put16(x, out, ref_index(x, f, one->s));
+        return 1;
+    }
+    if (t == 0x2d) {   // NVSE output variable, not a parameter the game's compiler understands
+        if (one->k != K_NAME || !find_local(x, one->s, &v)) return 0;
+        put8(x, out, v.type == 1 ? 's' : 'f');
+        put16(x, out, v.id);
         return 1;
     }
     if (t == 1 || t == 2 || t == 23) {
@@ -674,6 +688,17 @@ static void lambda_out(P *x, Buf *o, const char *text) {
         error(x, "the function inside this expression didn't compile%s", "");
         return;
     }
+    // A long function can overflow the game's 512-byte line buffer. Its
+    // compiled data has script lifetime. Keep an index, never an address
+    // supplied by script bytecode, in a source-only token.
+    if (fme_source_compile && len > 96) {
+        uint32_t fme_store_lambda(uint32_t, uint32_t);
+        uint32_t index = fme_store_lambda(data, len);
+        if (!index) { error(x, "too many compiled functions%s", ""); return; }
+        put8(x, o, 'f');
+        put32(x, o, index);
+        return;
+    }
     put8(x, o, 'F');
     put32(x, o, len);
     put(x, o, gp(data), (int)len);
@@ -867,7 +892,8 @@ static void args_expr(P *x, Buf *o, int operands, int max) {
     Buf all;
     all.n = 0;
     int n = 0;
-    while (n < max && !x->err && operand_starts(x)) {
+    while (n < max && !x->err && (operand_starts(x) ||
+           (!n && !operands && peek(x).k == K_OP && ops[peek(x).op].op == 15))) {
         Buf e;
         e.n = 0;
         expression(x, &e, operands ? 25 : 0);
@@ -1045,14 +1071,21 @@ static void parse_tramp(CPU *c, uintptr_t ctx) {   // cdecl (parameter count, pa
         return;
     }
     if ((ctx >> 18) &
-        1) {   // one of the game's own commands: the game's parser, unless a source script gives its first argument in parentheses
+        1) {   // one of the game's own commands: the game's parser, unless a source script gives an argument in parentheses
         int mine = 0;
         if (fme_source_compile) {
             uint32_t lb = ARG(2), pos = rds32(lb + LB_POS), len = rds32(lb + LB_LEN);
             const char *t = (const char *)gp(lb + LB_TEXT);
             while (pos < len && (t[pos] == ' ' || t[pos] == '\t' || t[pos] == ','))
                 pos++;
-            mine = pos < len && t[pos] == '(';
+            // SwapTexture and other vanilla commands can take expressions
+            // after literal arguments. Parentheses inside paths stay literal.
+            int quoted = 0;
+            for (; pos < len; pos++) {
+                if (t[pos] == '"') quoted = !quoted;
+                if (!quoted && t[pos] == ';') break;
+                if (!quoted && t[pos] == '(') { mine = 1; break; }
+            }
         }
         if (!mine) {
             uint32_t a[4] = {ARG(0), ARG(1), ARG(2), ARG(3)};
