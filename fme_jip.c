@@ -994,6 +994,31 @@ static void prefabs_read(void) {
         }
         if (d) closedir(d);
     }
+    // Built-in legacy UIO entry: The Mod Configuration Menu ships menus/prefabs/MCM/MCM.xml without a Data/uio/*.txt
+    // manifest and relies on UIO to inject it into StartMenu when another UI mod (e.g. Vanilla UI Plus) owns start_menu.xml.
+    if (plugin_loaded("The Mod Configuration Menu.esp")) {
+        int has_mcm = 0;
+        for (int i = 0; i < nprefabs; i++)
+            if (!strcasecmp(prefabs[i].menu, "StartMenu") && !strcasecmp(prefabs[i].prefab, "MCM/MCM.xml")) {
+                has_mcm = 1;
+                break;
+            }
+        if (!has_mcm) {
+            if (nprefabs == prefab_capacity) {
+                int cap = prefab_capacity ? prefab_capacity * 2 : 128;
+                Prefab *more = realloc(prefabs, (size_t)cap * sizeof *prefabs);
+                if (more) {
+                    prefabs = more;
+                    prefab_capacity = cap;
+                }
+            }
+            if (nprefabs < prefab_capacity) {
+                Prefab *pf = &prefabs[nprefabs++];
+                snprintf(pf->prefab, sizeof pf->prefab, "MCM/MCM.xml");
+                snprintf(pf->menu, sizeof pf->menu, "StartMenu");
+            }
+        }
+    }
     if (nprefabs) fx->log("menu extensions: %d prefabs listed in Data/uio", nprefabs);
 }
 // hooks.txt, Tile::ParseFile's entry (name, data, size; cdecl). When the game is about to read a menu's XML file, the
@@ -1046,6 +1071,8 @@ void fme_menu_xml(CPU *c) {
     int n = 0;
     for (int i = 0; i < nprefabs; i++) {
         if (strcasecmp(prefabs[i].menu, menu)) continue;
+        // Skip built-in MCM/MCM.xml if the menu already defines <_MCM> (e.g. MCM's own start_menu.xml).
+        if (!strcasecmp(prefabs[i].prefab, "MCM/MCM.xml") && memmem(t, len, "<_MCM>", 6)) continue;
         char p[1700];
         snprintf(p, sizeof p, "%s/Data/menus/prefabs/%s", rt_game_dir, prefabs[i].prefab);
         FILE *f = fopen(p, "rb");
@@ -1060,16 +1087,53 @@ void fme_menu_xml(CPU *c) {
             fclose(f);
             continue;
         }
-        char *more = realloc(add, al + (size_t)fl + 2);
-        if (!more) {
+        char *raw = malloc((size_t)fl + 1);
+        if (!raw) {
             fclose(f);
             free(add);
             return;
         }
-        add = more;
-        al += fread(add + al, 1, (size_t)fl, f);
-        add[al++] = '\n';
+        size_t got = fread(raw, 1, (size_t)fl, f);
+        raw[got] = 0;
         fclose(f);
+        // If the prefab itself uses <include .../> (e.g. MCM/MCM.xml), resolve it through the game's XML loader
+        // so nested includes (loose or in BSAs) are expanded before Tile::ParseFile parses the combined buffer.
+        const char *src_buf = raw;
+        size_t src_len = got;
+        if (strcasestr(raw, "<include")) {
+            char rel[256];
+            snprintf(rel, sizeof rel, "Data\\Menus\\Prefabs\\%s", prefabs[i].prefab);
+            for (char *s = rel; *s; s++)
+                if (*s == '/') *s = '\\';
+            uint32_t gname = gstrdup(rel);
+            if (gname) {
+                CPU saved2 = *c;
+                uint32_t pga[2] = {gname, 0}, pfile = fx->call(FNV_MENU_GETXML, 2, pga);
+                if (pfile) fx->call(FNV_XML_INCLUDES, 1, &pfile);
+                *c = saved2;
+                gfree(gname);
+                uint32_t plen = pfile ? rds32(pfile) : 0, ptext = pfile ? rds32(pfile + 4) : 0;
+                if (plen && ptext) {
+                    src_buf = gp(ptext);
+                    src_len = plen;
+                }
+            }
+        }
+        if ((uint64_t)len + al + (uint64_t)src_len + 17 > UINT32_MAX) {
+            free(raw);
+            continue;
+        }
+        char *more = realloc(add, al + src_len + 2);
+        if (!more) {
+            free(raw);
+            free(add);
+            return;
+        }
+        add = more;
+        memcpy(add + al, src_buf, src_len);
+        al += src_len;
+        add[al++] = '\n';
+        free(raw);
         n++;
     }
     if (!n) return;
@@ -6451,11 +6515,244 @@ static int c_disable_message(const FMECall *c, double *r) {
 
 int fme_stew_val(const FMECall *, double *);
 int fme_read_json(const FMECall *, double *);
+// Read the winning profile INIs once, after the game has loaded the plugin list.
+// Hot hooks use the snapshot, never the filesystem or the script INI cache.
+static const char *const stewie_path = "../NVSE/Plugins/nvse_stewie_tweaks.ini";
+static double tweak_number(const char *file, const char *section, const char *key, double fallback) {
+    IniVal *v = ini_find(file, section, key, 0);
+    if (!v) return fallback;
+    char *end;
+    double x = strtod(v->val, &end);
+    return end != v->val && isfinite(x) ? x : fallback;
+}
+int fme_vats_lag, fme_weapon_timer, fme_muzzle_light, fme_vats_cancel;
+int fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake;
+int fme_fast_hacking, fme_fast_save, fme_fast_dialog, fme_fast_lockpick;
+int fme_hide_harmless, fme_kill_source, fme_blast_direction, fme_real_hold;
+float fme_light_interval;
+_Atomic int fme_zlib_update;
+int fme_alpha_blend, fme_tex_effect, fme_patch_particles;
+
+void fme_load_native_fixes(void) {
+    ini_load(stewie_path);
+#define OPTION(key) (tweak_number(stewie_path, "Tweaks", key, 0) != 0)
+    fme_vats_cancel = OPTION("bLessRestrictiveVATSMenu");
+    fme_fast_hacking = OPTION("bFasterHackingTransition");
+    fme_fast_save = OPTION("bFasterSaveMenuClose");
+    fme_fast_dialog = OPTION("bDecreasedDialogueClickDelay");
+    fme_fast_lockpick = OPTION("bFasterEnterLockpickMenu");
+    fme_hide_harmless = OPTION("bHideGrenadeIndicatorForNoDamageExplosions");
+    fme_kill_source = OPTION("bFixKillChallengeSourceWeapon");
+    fme_blast_direction = OPTION("bExplosionKnockbackDirectionFix");
+    fme_real_hold = OPTION("bPipboyLightAndHolsteringIgnoreTimescale");
+    double interval = tweak_number(stewie_path, "Detection Light Timer", "fIntervalTimer", .25);
+    fme_light_interval = OPTION("bMoreFrequentNPCLightUpdates") && interval > 0 && interval <= 60 ? interval : 0;
+#undef OPTION
+    // Existing Wabbajack profiles omit native-only archives. Recognize the
+    // Base plugin combination, with per-feature overrides in Data/Config.
+    uint32_t dh = rds32(0x11c3f2c);
+    int base = dh && rds32(dh + 0x218) && plugin_loaded("ML Utilities Checker.esm") &&
+               plugin_loaded("d20Fixes.esm") && plugin_loaded("d20Consistency.esm");
+    const char *file = "MacBethVNV.ini";
+    ini_load(file);
+    fme_weapon_timer = tweak_number(file, "Fixes", "FastWeaponLagFix", base) != 0;
+    fme_vats_lag = tweak_number(file, "Fixes", "VATSLagFix", base) != 0;
+    fme_muzzle_light = tweak_number(file, "Fixes", "MuzzleFlashLightFix", base) != 0;
+    fme_external_emittance = tweak_number(file, "Fixes", "ExternalEmittanceFix", base) != 0;
+    fme_dof_fix = tweak_number(file, "Fixes", "DepthOfFieldFix", base) != 0;
+    fme_actor_cause = tweak_number(file, "Fixes", "ActorCauseSaveBloatFix", base) != 0;
+    fme_viewmodel_shake = tweak_number(file, "Fixes", "ViewmodelShakeFix", base) != 0;
+    fme_zlib_update = tweak_number(file, "Fixes", "zlibUpdate", base) != 0;
+    int alpha = tweak_number(file, "Fixes", "AlphaFixes", base) != 0;
+    const char *fart = "../NVSE/Plugins/FART.ini";
+    if (alpha) ini_load(fart);
+    fme_alpha_blend = alpha && tweak_number(fart, "Main", "bAlphaBlendFix", 1) != 0;
+    fme_tex_effect = alpha && tweak_number(fart, "Main", "bTexEffectFix", 1) != 0;
+    fme_patch_particles = alpha && tweak_number(fart, "Main", "bForcePatchParticles", 1) != 0;
+    if (base || alpha || fme_zlib_update)
+        fx->log("native fixes: zlib %d, alpha blend %d, texture effects %d, particles %d",
+                (int)fme_zlib_update, fme_alpha_blend, fme_tex_effect, fme_patch_particles);
+    if (base || fme_weapon_timer || fme_vats_lag || fme_muzzle_light || fme_external_emittance || fme_dof_fix || fme_actor_cause || fme_viewmodel_shake)
+        fx->log("native fixes: weapon timer %d, VATS lag %d, muzzle light %d, NPC light %.3f s, real-time holds %d, VATS cancel %d, external emittance %d, DoF %d, ActorCause %d, viewmodel %d",
+                fme_weapon_timer, fme_vats_lag, fme_muzzle_light, fme_light_interval, fme_real_hold, fme_vats_cancel,
+                fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake);
+}
+
+// NiAlphaProperty explicitly requests blending with bit 0. A mesh with
+// shader flag 3 suppresses the material alpha test, but can still fade.
+int fme_blend_required(uint32_t shader, uint32_t alpha) {
+    if (!ptr_ok(shader)) return 0;
+    return (ptr_ok(alpha) && (rds16(alpha + 0x18) & 1)) ||
+           (!(rds32(shader + 0x24) & 8) && rdsf(shader + 0x28) < 1.f) ||
+           rdsf(shader + 0x2c) < 1.f;
+}
+
+// The active render pass points to its geometry. Skip transparency
+// multisampling for texture effects and NiParticles only.
+int fme_suppress_tmsaa(void) {
+    if (!fme_tex_effect && !fme_patch_particles) return 0;
+    uint32_t pass = rds32(0x11f91e0), geometry = ptr_ok(pass) ? rds32(pass) : 0;
+    if (!ptr_ok(geometry)) return 0;
+    uint32_t shader = rds32(geometry + 0xa8);
+    if (fme_tex_effect && ptr_ok(shader) && (rds32(shader + 0x24) & (1u << 22))) return 1;
+    uint32_t vt = rds32(geometry), particles = ptr_ok(vt) ? rds32(vt + 0x30) : 0;
+    return fme_patch_particles && particles && fx->call_this(particles, geometry, 0, NULL) != 0;
+}
+
+// Retain both translations, in local and world space. The engine updates
+// the node immediately after centering it and again after restoration.
+static _Thread_local struct {
+    uint32_t node, local[3], world[3];
+} viewmodel;
+
+int fme_center_viewmodel(uint32_t node) {
+    if (!fme_viewmodel_shake || !ptr_ok(node) || viewmodel.node || !rds8(0x11de9d1)) return 0;
+    viewmodel.node = node;
+    for (int i = 0; i < 3; i++) {
+        viewmodel.local[i] = rds32(node + 0x58 + 4*i);
+        viewmodel.world[i] = rds32(node + 0x8c + 4*i);
+        wrs32(node + 0x58 + 4*i, 0);
+        wrs32(node + 0x8c + 4*i, 0);
+    }
+    return 1;
+}
+
+int fme_align_viewmodel(uint32_t node) {
+    if (!node || viewmodel.node != node) return 0;
+    uint32_t pc = rds32(0x11dea3c), scene = rds32(0x11dea0c);
+    uint32_t eye = ptr_ok(pc) ? rds32(pc + 0xe34) : 0;
+    uint32_t camera = ptr_ok(scene) ? rds32(scene + 0xa0) : 0;
+    if (ptr_ok(eye) && ptr_ok(camera) && !rds32(0x11f2258) &&
+        !(fx->call_this(0x8a8870, pc, 0, NULL) & 0xff)) {
+        for (int i = 0; i < 12; i += 4) wrs32(camera + 0x8c + i, rds32(eye + 0x8c + i));
+    }
+    return 1;
+}
+
+void fme_restore_viewmodel(uint32_t node) {
+    if (!node || viewmodel.node != node) return;
+    for (int i = 0; i < 3; i++) {
+        wrs32(node + 0x58 + 4*i, viewmodel.local[i]);
+        wrs32(node + 0x8c + 4*i, viewmodel.world[i]);
+    }
+    viewmodel.node = 0;
+}
+
+// The engine already consumed the variable-length count. Advance only over
+// complete ActorCause entries in the current BGSLoadGameBuffer chunk. If the
+// layout can't be verified, leave both the count and cursor to the engine.
+uint32_t fme_actor_cause_count(uint32_t buffer, uint32_t count) {
+    if (!fme_actor_cause || !count || !ptr_ok(buffer)) return count;
+    uint32_t manager = rds32(0x11ddf38);
+    if (!ptr_ok(manager)) return count;
+    uint32_t stride = rds8(manager + 0x248) < 8 ? 40 : 42;
+    uint32_t end = rds32(buffer + 8), pos = rds32(buffer + 12);
+    if (pos > end || count > (end - pos) / stride) return count;
+    wrs32(buffer + 12, pos + count * stride);
+    return 0;
+}
+
+// The secondary BSTimer at HUDMainMenu+0x224 is used by the weapon HUD.
+// The main BSTimer and the other menu timers keep their original pacing.
+int fme_weapon_timer_site(uint32_t timer) {
+    if (!fme_weapon_timer) return 0;
+    uint32_t hud = rds32(0x11d96c0);
+    return ptr_ok(hud) && timer == hud + 0x224;
+}
+
+int fme_vats_refresh(uint32_t menu) {
+    return ptr_ok(menu) && rds8(menu + 0xf8);
+}
+
+void fme_sync_muzzle_light(uint32_t flash) {
+    if (!fme_muzzle_light || !ptr_ok(flash)) return;
+    uint32_t light = rds32(flash + 0x10);
+    if (!ptr_ok(light)) return;
+    // NiAVObject's application-culled bit is the inverse of flash activity.
+    uint8_t flags = rds8(light + 0x30);
+    wrs8(light + 0x30, (flags & ~1u) | !rds8(flash));
+}
+
+// External emittance. Keep the climate's explicit weather when possible.
+// During a transition only reuse the saved pointer if Sky still owns it.
+static uint32_t emittance_weather;
+uint32_t fme_emittance_weather(uint32_t weather) {
+    if (weather) return emittance_weather = weather;
+    uint32_t sky = rds32(0x11dea20);
+    uint32_t current = ptr_ok(sky) ? rds32(sky + 0x10) : 0;
+    if (!emittance_weather) emittance_weather = current;
+    return current;
+}
+
+int fme_emittance_colors(uint32_t sky, uint32_t args) {
+    uint32_t out = rds32(args), weather = rds32(args + 4);
+    uint32_t from = rds32(args + 16), to = rds32(args + 20);
+    if (!ptr_ok(out) || !ptr_ok(weather) || !ptr_ok(sky) || !ptr_ok(from) || !ptr_ok(to)) return 0;
+    uint32_t i = rds32(from), j = rds32(to);
+    if (i >= 6 || j >= 6) return 0;
+    if (!emittance_weather) emittance_weather = weather;
+    uint32_t other = emittance_weather == rds32(sky + 0x10) || emittance_weather == rds32(sky + 0x14)
+                     ? emittance_weather : weather;
+    // TESWeather color group 4 contains six packed time-of-day colors.
+    wrs32(out,      rds32(weather + 0x168 + 4*i));
+    wrs32(out + 4,  rds32(weather + 0x168 + 4*j));
+    wrs32(out + 8,  rds32(other + 0x168 + 4*i));
+    wrs32(out + 12, rds32(other + 0x168 + 4*j));
+    return 1;
+}
+
+int fme_emittance_material(uint32_t shader, uint32_t material) {
+    if (!ptr_ok(shader) || !(rds32(shader + 0x24) & 0x20000000)) return 0;
+    uint32_t sky = rds32(0x11dea20);
+    float slot = truncf(rdsf(shader + 0x30));
+    if (!ptr_ok(sky) || !isfinite(slot) || (slot < 0 && !ptr_ok(material))) return 0;
+    // A negative sky color index applies the material's emissive multiplier.
+    float scale = slot < 0 ? rdsf(material + 0x40) : 1.f;
+    uint32_t rgb = sky + 0x3c + 12 * (uint32_t)fminf(fabsf(slot), 9.f);
+    for (unsigned i = 0; i < 12; i += 4) wrsf(0x1202010 + i, scale * rdsf(rgb + i));
+    wrsf(0x120201c, fminf(rdsf(shader + 0x28), 1.f));
+    return 1;
+}
+
+// Use the game's own image-space renderer. The two hooks in the frame
+// renderer move DoF ahead of the viewmodel, then disable the duplicate pass.
+void fme_render_dof(uint32_t renderer, uint32_t args) {
+    if (!rds8(0x12023d4)) return;
+    uint32_t targets[] = {rds32(args), rds32(args + 4)};
+    fx->call_this(0x875e40, renderer, 2, targets);
+    uint32_t manager = rds32(0x11f91ac);
+    if (!manager) return;
+    uint32_t effect[] = {4, rds32(0x11f4748), targets[1], targets[1], 0, 1};
+    fx->call_this(0xb97550, manager, 6, effect);
+}
+
+void fme_render_image_space(uint32_t renderer, uint32_t args) {
+    uint32_t pass[] = {rds32(args), rds32(args + 4), rds32(args + 8), rds32(args + 12)};
+    uint8_t enabled = rds8(0x12023d4);
+    wrs8(0x12023d4, 0);
+    fx->call_this(0x875fd0, renderer, 4, pass);
+    wrs8(0x12023d4, enabled);
+}
+
+double fme_hold_elapsed(double total, float delta, float scale) {
+    if (!fme_real_hold || !(scale > 0) || !isfinite(scale)) return total;
+    double adjusted = total - delta + (double)delta / scale;
+    return isfinite(adjusted) && adjusted <= 3.402823466e38 ? adjusted : total;
+}
+
+uint32_t fme_hit_weapon(uint32_t victim) {
+    if (!fme_kill_source || !ptr_ok(victim)) return 0;
+    uint32_t process = rds32(victim + 0x68);
+    if (!ptr_ok(process) || rds32(process + 0x28) > 1) return 0;
+    uint32_t hit = rds32(process + 0x240);
+    return ptr_ok(hit) ? rds32(hit + 0x30) : 0;
+}
+
 double fme_tweak_value(char *key) {
     char *section = strchr(key, ':');
     if (!section) return 0;
     *section++ = 0;
-    const char *file = "../NVSE/Plugins/nvse_stewie_tweaks.ini";
+    const char *file = stewie_path;
     ini_load(file);
     IniVal *v = ini_find(file, section, key, 0);
     return v ? strtod(v->val, NULL) : 0;
@@ -7359,6 +7656,55 @@ static int c_available_perks(const FMECall *c, double *r) {
     }
     return 1;
 }
+// ToANSIChar keyCode [bIgnoreKeyboardState=0] (ShowOff NVSE 1.82+): DirectInput scancode to printable ASCII char,
+// or "" for non-printable/control keys. Applies current Shift state unless bIgnoreKeyboardState is non-zero.
+static int c_toansichar(const FMECall *c, double *r) {
+    ARGS(2);
+    int dik = (int)a[0].u;
+    int ignore_state = HAS(1) && a[1].u != 0;
+    int shift = !ignore_state && (fme_key_down(42) || fme_key_down(54));
+    char ch = 0;
+    static const char unshifted[128] = {
+        [2] = '1', [3] = '2', [4] = '3', [5] = '4', [6] = '5', [7] = '6', [8] = '7', [9] = '8',
+        [10] = '9', [11] = '0', [12] = '-', [13] = '=',
+        [16] = 'q', [17] = 'w', [18] = 'e', [19] = 'r', [20] = 't', [21] = 'y', [22] = 'u', [23] = 'i',
+        [24] = 'o', [25] = 'p', [26] = '[', [27] = ']',
+        [30] = 'a', [31] = 's', [32] = 'd', [33] = 'f', [34] = 'g', [35] = 'h', [36] = 'j', [37] = 'k',
+        [38] = 'l', [39] = ';', [40] = '\'', [41] = '`', [43] = '\\',
+        [44] = 'z', [45] = 'x', [46] = 'c', [47] = 'v', [48] = 'b', [49] = 'n', [50] = 'm',
+        [51] = ',', [52] = '.', [53] = '/', [55] = '*', [57] = ' ',
+        [71] = '7', [72] = '8', [73] = '9', [74] = '-', [75] = '4', [76] = '5', [77] = '6', [78] = '+',
+        [79] = '1', [80] = '2', [81] = '3', [82] = '0', [83] = '.', [86] = '\\',
+    };
+    static const char shifted[128] = {
+        [2] = '!', [3] = '@', [4] = '#', [5] = '$', [6] = '%', [7] = '^', [8] = '&', [9] = '*',
+        [10] = '(', [11] = ')', [12] = '_', [13] = '+',
+        [16] = 'Q', [17] = 'W', [18] = 'E', [19] = 'R', [20] = 'T', [21] = 'Y', [22] = 'U', [23] = 'I',
+        [24] = 'O', [25] = 'P', [26] = '{', [27] = '}',
+        [30] = 'A', [31] = 'S', [32] = 'D', [33] = 'F', [34] = 'G', [35] = 'H', [36] = 'J', [37] = 'K',
+        [38] = 'L', [39] = ':', [40] = '"', [41] = '~', [43] = '|',
+        [44] = 'Z', [45] = 'X', [46] = 'C', [47] = 'V', [48] = 'B', [49] = 'N', [50] = 'M',
+        [51] = '<', [52] = '>', [53] = '?', [55] = '*', [57] = ' ',
+        [71] = '7', [72] = '8', [73] = '9', [74] = '-', [75] = '4', [76] = '5', [77] = '6', [78] = '+',
+        [79] = '1', [80] = '2', [81] = '3', [82] = '0', [83] = '.', [86] = '|',
+    };
+    if (dik >= 0 && dik < 128)
+        ch = shift ? shifted[dik] : unshifted[dik];
+    else if (dik == 141)
+        ch = '=';
+    else if (dik == 181)
+        ch = '/';
+    char out[2] = {ch, 0};
+    *r = fme_str_new(out, mod_of(c));
+    return 1;
+}
+// GetSpellUsageNumEx spellForm (ShowOff NVSE 1.82+): actor's spell/ingestible usage count (0 when untracked).
+static int c_getspellusagenumex(const FMECall *c, double *r) {
+    ARGS(1);
+    (void)a;
+    *r = 0;
+    return 1;
+}
 int fme_showoff_string(const FMECall *c, double *r);
 static const struct {
     const char *name;
@@ -7838,6 +8184,9 @@ static const struct {
     {"SetOptionalPatch", 0, "0001", c_setoptionalpatch},
     {"ToggleItemUnique", 0, "3d01", c_toggleitemunique},
     {"InitRockItLauncher", 0, "03", c_initrockitlauncher},
+    // ShowOff NVSE 1.82+
+    {"ToANSIChar", 2, "0181", c_toansichar},
+    {"GetSpellUsageNumEx", 0, "3d", c_getspellusagenumex},
 };
 static uint8_t ret_of[0x8000];
 int fme_knvse_ret_type(uint16_t op);   // fme_knvse.c
@@ -7895,6 +8244,7 @@ static const struct { const char *name, *alias; } plugin_aliases[] = {
     {"SetJohnnyOnCompleteQuestEventHandler", "SetOnCompleteQuestEventHandler"},
     {"SetJohnnyOnAddPerkEventHandler", "SetOnAddPerkEventHandler"},
     {"SetJohnnyOnRemovePerkEventHandler", "SetOnRemovePerkEventHandler"},
+    {"StewVal", "StewieGetValue"},
 };
 // fills cmd (and p: up to 22 parameters) when this file implements the command
 int fme_plugin_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p) {

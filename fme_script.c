@@ -390,10 +390,44 @@ static int first_is_nvse(const char *p, const char *end) {   // a line whose com
 }
 // lambda parameters declared in place ("{int x, ref r} => ...", "begin function {int x}" inside an expression) become
 // declarations after the script's first line, the braces keeping the names
+static int hoisted_seen(char (*seen)[64], int *nseen, const char *name, size_t len) {
+    if (len == 0 || len >= 64) return 0;
+    for (int i = 0; i < *nseen; i++)
+        if (strlen(seen[i]) == len && !strncasecmp(seen[i], name, len)) return 1;
+    if (*nseen < 128) {
+        memcpy(seen[*nseen], name, len);
+        seen[*nseen][len] = 0;
+        (*nseen)++;
+    }
+    return 0;
+}
+static int src_declares_var(const char *src, const char *name, size_t len) {
+    static const char *types[] = {"short", "long", "int", "float", "ref", "reference", "array_var", "string_var"};
+    for (const char *p = src; *p;) {
+        const char *nl = strchr(p, '\n'), *end = nl ? nl : p + strlen(p);
+        const char *q = p;
+        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
+        if (q < end && *q != ';') {
+            for (unsigned i = 0; i < 8; i++) {
+                if (!word_is(q, types[i])) continue;
+                const char *v = q + strlen(types[i]);
+                while (v < end && (*v == ' ' || *v == '\t')) v++;
+                const char *ve = v;
+                while (ve < end && (isalnum((unsigned char)*ve) || *ve == '_')) ve++;
+                if ((size_t)(ve - v) == len && !strncasecmp(v, name, len)) return 1;
+                break;
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+    return 0;
+}
 static char *hoist_params(const char *src) {
     static const char *types[] = {"short", "long", "int", "float", "ref", "reference", "array_var", "string_var"};
     size_t n = strlen(src), cap = n * 2 + 256, o = 0, dn = 0;
     char *body = malloc(cap), *decl = malloc(cap);
+    char seen[128][64];
+    int nseen = 0;
     int any = 0, inq = 0;
     for (const char *p = src; *p;) {
         if (*p == '"') inq = !inq;
@@ -412,7 +446,8 @@ static char *hoist_params(const char *src) {
                 int assign = *eq == '=' && eq[1] != '=';
                 if (end == v || (!assign && *end != ')')) break;
                 if (assign) body[o++] = '(';
-                dn += (size_t)sprintf(decl + dn, "%.*s\r\n", (int)(end-q), q);
+                if (!hoisted_seen(seen, &nseen, v, (size_t)(end - v)) && !src_declares_var(src, v, (size_t)(end - v)))
+                    dn += (size_t)sprintf(decl + dn, "%.*s\r\n", (int)(end-q), q);
                 o += (size_t)sprintf(body + o, "%.*s", (int)(end-v), v);
                 any = 1;
                 p = assign ? end : end + 1;
@@ -448,7 +483,8 @@ static char *hoist_params(const char *src) {
                     while (ne < e && (isalnum((unsigned char)*ne) || *ne == '_'))
                         ne++;
                     if (ne > nm && q > w) {
-                        dn += (size_t)sprintf(decl + dn, "%.*s %.*s\r\n", (int)(q - w), w, (int)(ne - nm), nm);
+                        if (!hoisted_seen(seen, &nseen, nm, (size_t)(ne - nm)) && !src_declares_var(src, nm, (size_t)(ne - nm)))
+                            dn += (size_t)sprintf(decl + dn, "%.*s %.*s\r\n", (int)(q - w), w, (int)(ne - nm), nm);
                         o += (size_t)sprintf(body + o, "%s%.*s", first ? "" : ", ", (int)(ne - nm), nm);
                         first = 0;
                         any = 1;

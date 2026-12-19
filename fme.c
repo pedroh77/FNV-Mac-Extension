@@ -740,6 +740,8 @@ void fme_frame(CPU *c) {
     if (frame == 300) {
         void fme_compile_sources(void);
         CPU saved = *c;
+        void fme_load_native_fixes(void);
+        fme_load_native_fixes();
         fme_compile_sources();
         void fme_script_runner_init(void);
         fme_script_runner_init();   // JIP's script runner files (fme_expr.c)

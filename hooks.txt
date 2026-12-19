@@ -285,3 +285,53 @@ c7c151 void fme_ragdoll_event(uint32_t); fme_ragdoll_event(R_ecx);
 # Allocate FontManager with slots 10..89 after the engine's nine words.
 a167f0 { wr32(R_esp, 0x164); }
 a1682e { void fme_extend_fonts(uint32_t); fme_extend_fonts(R_ecx); }
+
+# VNV native fixes. Keep the weapon HUD timer out of the BSTimer sleep path.
+aa4fcd { int fme_weapon_timer_site(uint32_t); if (fme_weapon_timer_site(rd32(R_ebp - 0x14))) goto L_aa4fe2; }
+7f4058 { extern int fme_vats_lag; int fme_vats_refresh(uint32_t); if (fme_vats_lag) { if (fme_vats_refresh(rd32(R_ebp - 0x78))) goto L_7f405e; goto L_7f4189; } }
+9bb158 { void fme_sync_muzzle_light(uint32_t); fme_sync_muzzle_light(R_ecx); }
+# Stewie settings. Preserve the randomized part of the NPC detection light timer.
+922f72 { extern float fme_light_interval; if (fme_light_interval > 0) ST(0) += fme_light_interval - rdd(0x1021928); }
+967481 { double fme_hold_elapsed(double,float,float); ST(0) = fme_hold_elapsed(ST(0), rdf(R_ebp + 8), rdf(0x11ac3a0)); }
+940b6d { double fme_hold_elapsed(double,float,float); ST(0) = fme_hold_elapsed(ST(0), rdf(R_ebx + 8), rdf(0x11ac3a0)); }
+77e864 { extern int fme_hide_harmless; if (fme_hide_harmless && R_eax && rdf(R_eax + 0x78) == 0) R_eax = 0; }
+89db88 { uint32_t fme_hit_weapon(uint32_t); uint32_t w_ = fme_hit_weapon(rd32(R_ebp - 0x18)); if (w_) R_eax = w_; }
+89c8e2 { extern int fme_blast_direction; if (fme_blast_direction && R_ecx && rd32(R_ecx + 8)) { R_eax = rd32(R_ecx + 8) + 0x30; goto L_89c8f1; } }
+7ef608 { extern int fme_vats_cancel; if (fme_vats_cancel) R_eax = 2; }
+7ef72d { extern int fme_vats_cancel; if (fme_vats_cancel) R_eax = 2; }
+7efac7 { extern int fme_vats_cancel; if (fme_vats_cancel) R_eax = 2; }
+7ed2fb { extern int fme_vats_cancel; if (fme_vats_cancel) R_eax = 2; }
+7ed30f { extern int fme_vats_cancel; if (fme_vats_cancel) goto L_7ed311; }
+7671a1 { extern int fme_fast_hacking; if (fme_fast_hacking) R_eax -= 2500; }
+7d5b30 { extern int fme_fast_save; if (fme_fast_save) R_eax -= 3000; }
+762538 { extern int fme_fast_dialog; if (fme_fast_dialog && R_eax >= 256) goto L_76253a; }
+7cecbe { extern int fme_fast_dialog; if (fme_fast_dialog && R_eax > 256) goto L_7cecc4; }
+7cf63b { extern int fme_fast_dialog; if (fme_fast_dialog) goto L_7cf63d; }
+78ec53 { extern int fme_fast_lockpick; if (fme_fast_lockpick && !rd32(rd32(R_ebp - 0x148) + 0x28)) ST(0) *= 1000000.; }
+# External emittance for both climate paths, shader clones and unlit materials.
+551ed3 { extern int fme_external_emittance; uint32_t fme_emittance_weather(uint32_t); if (fme_external_emittance) R_eax = fme_emittance_weather(R_eax); }
+552161 { extern int fme_external_emittance; uint32_t fme_emittance_weather(uint32_t); if (fme_external_emittance) R_eax = fme_emittance_weather(R_eax); }
+551f5f { extern int fme_external_emittance; int fme_emittance_colors(uint32_t,uint32_t); if (fme_external_emittance && fme_emittance_colors(R_ecx, R_esp)) { R_esp += 24; goto L_551f64; } }
+552205 { extern int fme_external_emittance; int fme_emittance_colors(uint32_t,uint32_t); if (fme_external_emittance && fme_emittance_colors(R_ecx, R_esp)) { R_esp += 24; goto L_55220a; } }
+b6fe5e { extern int fme_external_emittance; if (fme_external_emittance && R_esi) wr32(R_esi + 0x30, rd32(R_edi + 0x30)); }
+bc9b15 { extern int fme_external_emittance; int fme_emittance_material(uint32_t,uint32_t); if (fme_external_emittance && fme_emittance_material(rd32(R_esp), rd32(R_esp + 4))) { R_esp += 8; goto L_bc9b1a; } }
+# Run depth of field before the first-person pass and only once per frame.
+870f28 { extern int fme_dof_fix; if (fme_dof_fix) goto L_870f9b; }
+870fbd { extern int fme_dof_fix; void fme_render_dof(uint32_t,uint32_t); if (fme_dof_fix) { fme_render_dof(R_ecx, R_esp); R_esp += 8; goto L_870fc2; } }
+870fc2 { extern int fme_dof_fix; if (fme_dof_fix) { if (rd8(R_ebp - 0x13)) goto L_870f30; goto L_870fe1; } }
+870f79 { extern int fme_dof_fix; if (fme_dof_fix) goto L_870fe1; }
+8710e4 { extern int fme_dof_fix; void fme_render_image_space(uint32_t,uint32_t); if (fme_dof_fix) { fme_render_image_space(R_ecx, R_esp); R_esp += 16; goto L_8710e9; } }
+b6cbbd { extern int fme_dof_fix; if (fme_dof_fix) { wr32(R_eax, 0x71); goto L_b6cbc3; } }
+# ActorCause. Keep the zero count placeholder written by the game, and
+# consume previously serialized entries without rebuilding their lists.
+66e099 { extern int fme_actor_cause; if (fme_actor_cause) goto L_66e0b7; }
+66e3de { extern int fme_actor_cause; if (fme_actor_cause) goto L_66e428; }
+66e49e { uint32_t fme_actor_cause_count(uint32_t,uint32_t); R_eax = fme_actor_cause_count(rd32(R_ebp + 8), R_eax); }
+# Center the first-person node only for the duration of its render pass.
+874ebf { int fme_center_viewmodel(uint32_t); if (fme_center_viewmodel(rd32(R_ebp - 0x14))) goto L_874f4e; }
+874f5a { int fme_align_viewmodel(uint32_t); if (fme_align_viewmodel(rd32(R_ebp - 0x14))) goto L_874f66; }
+875956 { void fme_restore_viewmodel(uint32_t); fme_restore_viewmodel(R_ecx); }
+
+# Alpha Fixes. Preserve the engine's own blend factors and state cache.
+be2034 { extern int fme_alpha_blend; int fme_blend_required(uint32_t,uint32_t); if (fme_alpha_blend) { if (fme_blend_required(R_ecx,R_esi)) goto L_be2061; goto L_be204e; } }
+b9956c { int fme_suppress_tmsaa(void); if (rd32(R_esp) && fme_suppress_tmsaa()) wr32(R_esp,0); }
