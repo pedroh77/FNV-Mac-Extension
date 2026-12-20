@@ -1177,7 +1177,7 @@ static const char *xml_skip_comment_or_pi(const char *p, const char *end) {
     }
     return NULL;
 }
-static int xml_is_name_char(int c) { return isalnum((unsigned char)c) || c == '_' || c == ':' || c == '-' || c == '.'; }
+static int xml_is_name_char(int c) { return isalnum((unsigned char)c) || c == '_' || c == ':' || c == '-' || c == '.' || c == '+'; }
 static const char *xml_tag_name_end(const char *p, const char *end) {
     const char *q = p;
     while (q < end && xml_is_name_char(*q)) q++;
@@ -1351,22 +1351,42 @@ static char *fme_xml_inject_into(const char *xml, size_t len, const char *elem, 
                 const char *gt = xml_tag_end(ne, end);
                 if (!gt) break;
                 if (!xml_tag_self_closing(p, gt)) {
-                    const char *close = xml_find_matching_close(xml, len, (size_t)(gt + 1 - xml), ns, (size_t)(ne - ns));
-                    if (close) pos = (size_t)(close - xml);
+                    char dummy[2];
+                    if (xml_get_attr_ci(ne, (size_t)(gt - ne), "name", dummy, sizeof dummy)) {
+                        const char *close = xml_find_matching_close(xml, len, (size_t)(gt + 1 - xml), ns, (size_t)(ne - ns));
+                        const char *close_gt = close ? xml_tag_end(close + 2, end) : NULL;
+                        if (close && close_gt) {
+                            const char *r = close_gt + 1;
+                            while (r < end) {
+                                r = xml_skip_ws(r);
+                                if (r >= end) break;
+                                const char *skip = xml_skip_comment_or_pi(r, end);
+                                if (skip) { r = skip; continue; }
+                                break;
+                            }
+                            if (r >= end) pos = (size_t)(close - xml);
+                        }
+                    }
                 }
                 break;
             }
             if (pos == (size_t)-1) pos = len;
         }
     }
-    char *out = malloc(len + payload_len + 2);
+    int need_nl = (pos > 0 && xml[pos - 1] != '\n');
+    size_t extra = (size_t)need_nl + 1;
+    char *out = malloc(len + payload_len + extra + 1);
     if (!out) return NULL;
     memcpy(out, xml, pos);
-    memcpy(out + pos, payload, payload_len);
-    out[pos + payload_len] = '\n';
-    memcpy(out + pos + payload_len + 1, xml + pos, len - pos);
-    out[len + payload_len + 1] = 0;
-    if (out_len) *out_len = len + payload_len + 1;
+    size_t off = pos;
+    if (need_nl) out[off++] = '\n';
+    memcpy(out + off, payload, payload_len);
+    off += payload_len;
+    out[off++] = '\n';
+    memcpy(out + off, xml + pos, len - pos);
+    off += len - pos;
+    out[off] = 0;
+    if (out_len) *out_len = off;
     return out;
 }
 #define FNV_MENU_GETXML 0x00a1c9b0u    // Menu::GetXML(name, 0) (cdecl): {length, text}
