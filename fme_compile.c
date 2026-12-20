@@ -278,6 +278,7 @@ static int find_script_var(P *x, uint32_t script, const char *name,
     }
     return 0;
 }
+static int in_edid_lookup;
 static uint32_t form_by_name(const char *w) {
     if (!strcasecmp(w, "player") || !strcasecmp(w, "playerref")) return fx->lookup_form(0x14);
     size_t l = strlen(w);
@@ -294,9 +295,20 @@ static uint32_t form_by_name(const char *w) {
         uint32_t f = fx->lookup_form((uint32_t)strtoul(w, NULL, 16));
         if (f) return f;
     }
-    if (l < 8) return 0;
-    uint32_t id = fme_edid_find(w);
-    return id ? fx->lookup_form(id) : 0;
+    if (l >= 8) {
+        uint32_t id = fme_edid_find(w);
+        if (id) return fx->lookup_form(id);
+    }
+    // Fall back to the engine's own EditorID table (handles built-in forms like UMON and BobbyPin).
+    uint32_t g = gstrdup(w);
+    uint32_t f = 0;
+    if (g) {
+        in_edid_lookup = 1;
+        f = fx->call(0x00483a00u, 1, &g);
+        in_edid_lookup = 0;
+        gfree(g);
+    }
+    return f;
 }
 static uint16_t ref_index(P *x, uint32_t form,
                           const char *name) {   // the form in the script's reference list (1-based)
@@ -1169,7 +1181,7 @@ uint32_t fme_block_parser(void) {
 // TESForm::GetFormByEditorID (0x483a00, hooks.txt): the game keeps few editor IDs at run time, so while a source
 // script compiles, a name it doesn't find is looked up in the loaded plugins' records
 int fme_edid_hook(CPU *c) {
-    if (!fme_source_compile) return 0;
+    if (!fme_source_compile || in_edid_lookup) return 0;
     uint32_t np = rds32(c->esp + 4);
     if (np < 0x10000) return 0;
     if (!fx) fx = fme_api();

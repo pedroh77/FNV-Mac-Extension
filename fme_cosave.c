@@ -147,7 +147,7 @@ void fme_cosave_save(const char *name) {
             double d;
             const char *s;
             fme_aux_value(i, k, &t, &d, &s);
-            if (t == 3) {
+            if (t == 4) {
                 fputs("V S:", f);
                 esc(f, s);
                 fputc('\n', f);
@@ -283,7 +283,7 @@ void fme_cosave_load(const char *name) {
             char *v = strtok_r(NULL, " ", &sv);
             if (!v || v[1] != ':') continue;
             if (v[0] == 'S')
-                fme_aux_put(xo, xm, xn, 3, 0, unesc(v + 2));
+                fme_aux_put(xo, xm, xn, 4, 0, unesc(v + 2));
             else if (v[0] == 'F')
                 fme_aux_put(xo, xm, xn, 2, map_form((uint32_t)strtod(v + 2, NULL)), NULL);
             else

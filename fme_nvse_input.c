@@ -127,6 +127,12 @@ static int c_list_add(const FMECall *c, double *r) {
     *r = ladd(l, a[1].u, a[2].type != FME_PARAM_ABSENT ? (int)num(&a[2]) : -1);
     return 1;
 }
+int fme_list_add_form(uint32_t list, uint32_t form, int index, int check_dup) {
+    uint32_t l = flst(list);
+    if (!l || !form) return -1;
+    if (check_dup && lindex(l, form) >= 0) return -1;
+    return ladd(l, form, index);
+}
 // ListAddReference formList [index] [checkForDup] (0x1443, nvse_cmds.inc): the same, on the calling reference.
 static int c_list_addref(const FMECall *c, double *r) {
     A(3) uint32_t l = flst(a[0].u);

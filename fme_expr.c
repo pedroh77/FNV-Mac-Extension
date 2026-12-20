@@ -5242,3 +5242,24 @@ int fme_read_json(const FMECall *c, double *r) {
     }
     DONE;
 }
+int fme_list_add_array(const FMECall *c, double *r) {
+    int fme_list_add_form(uint32_t, uint32_t, int, int);
+    ARGS(4, 0);
+    *r = 0;
+    if (na >= 2 && a[0].t == T_FORM && a[1].t == T_ARR) {
+        Arr *ar = fme_arr(a[1].arr);
+        int idx = na > 2 ? (int)to_num(&a[2]) : -1;
+        int check_dup = na > 3 ? (to_num(&a[3]) != 0) : 1;
+        int added = 0;
+        uint32_t list = a[0].form ? fx->lookup_form(a[0].form) : 0;
+        for (int i = 0; list && ar && i < ar->n; i++) {
+            if (ar->el[i].v.type == V_FORM && ar->el[i].v.form) {
+                uint32_t form = fx->lookup_form(ar->el[i].v.form);
+                if (form && fme_list_add_form(list, form, idx >= 0 ? idx + added : -1, check_dup) >= 0)
+                    added++;
+            }
+        }
+        *r = added;
+    }
+    DONE;
+}

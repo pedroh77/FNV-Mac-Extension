@@ -219,6 +219,8 @@ static void build_edids(void) {
         snprintf(p, sizeof p, "%s/Data/%s", rt_game_dir, (const char *)gp(f + 0x20));
         scan_plugin(p, (int)i);
     }
+    edid_add("BobbyPin", 0x0au);   // FalloutNV.exe built-in EDID for Lockpick (0x0A), used by MCMExtender
+    edid_add("UMON", 0x14fu);      // FalloutNV.exe built-in MGEF "Usage Monitor Effect" (0x14F), used by PipBoyUITweaks
     qsort(edids, (size_t)nedids, sizeof *edids, edid_cmp);
     fx->log("source scripts: %d editor IDs from %u plugins", nedids, rds32(d + 0x218));
 }
@@ -797,6 +799,12 @@ static char *translate2(const char *src) {
                 x++;
             int fv =
                 0;   // Quest.variable: the game's own compiler takes it, now that it finds the quest (fme_edid_hook)
+            // NVSE parenthesized command argument (e.g. "Player.GetAV (fItemStat) < iComp"): route through eval.
+            for (const char *q = x, *prev = NULL; q < end && !fv; q++) {
+                if (*q == '"') { while (++q < end && *q != '"') {} continue; }
+                if (*q == '(' && prev && (isalnum((unsigned char)*prev) || *prev == '_')) fv = 1;
+                if (*q != ' ' && *q != '\t') prev = q;
+            }
             if (word_is(x, "eval") || end - x > 56 || fv) {   // NVSE's expression: to eval's parser whole, as a string (fme_compile.c unwraps it)
                 if (word_is(x, "eval")) x += 4;
                 while (x < end && (*x == ' ' || *x == '\t'))
