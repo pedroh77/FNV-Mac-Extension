@@ -130,6 +130,58 @@ static void exec_tramp(CPU *c, uintptr_t ctx) {
     c->eax = ok ? 1 : 0;
 }
 
+// MenuMode 4: JIP LN NVSE's title-screen test. These are bytes in the game's menu-visibility table,
+// indexed by menu ID (Loading, Start and HUDMain). The StartMenu object at 0x011daac0 is the pause
+// menu, not the title screen, so testing its fields never identifies MenuMode 4 correctly.
+int fme_is_main_menu(void) {
+    uint32_t visibility = 0x011f308fu;
+    return rds8(visibility + 0x3efu) && rds8(visibility + 0x3f5u) && rds8(visibility + 0x3ecu);
+}
+
+static void menumode_echo(CPU *c, uint32_t menu_type, double v) {
+    if (!api_is_console()) return;
+    uint32_t words[2];
+    memcpy(words, &v, sizeof v);
+    uint32_t a[4] = {0x01034da0u, menu_type, words[0], words[1]};
+    guest_call(c, 0x00703c00u, 4, a);
+}
+
+static void menumode_cond_tramp(CPU *c) {
+    uint32_t this_obj = ARG(0), menu_type = ARG(1), arg2 = ARG(2), res = ARG(3);
+    if (menu_type == 4u) {
+        double v = fme_is_main_menu() ? 1.0 : 0.0;
+        if (res) wrsd(res, v);
+        menumode_echo(c, 4u, v);
+        c->eax = 1;
+        return;
+    }
+    uint32_t a[4] = {this_obj, menu_type, arg2, res};
+    c->eax = guest_call(c, 0x0059c380u, 4, a) & 0xffu;
+}
+
+static void menumode_exec_tramp(CPU *c) {
+    uint32_t params = ARG(0), data = ARG(1), this_obj = ARG(2), cont = ARG(3), script = ARG(4), locals = ARG(5),
+             res = ARG(6), offp = ARG(7);
+    uint32_t mt = gcalloc(1, 4);
+    uint32_t pa[8] = {params, data, offp, this_obj, cont, script, locals, mt};
+    uint32_t ok = guest_call(c, FNV_PARSE_PARAMS, 8, pa) & 0xffu;
+    uint32_t menu_type = rds32(mt);
+    gfree(mt);
+    if (!ok) {
+        c->eax = 0;
+        return;
+    }
+    if (menu_type == 4u) {
+        double v = fme_is_main_menu() ? 1.0 : 0.0;
+        if (res) wrsd(res, v);
+        menumode_echo(c, 4u, v);
+        c->eax = 1;
+        return;
+    }
+    uint32_t ea[4] = {0, menu_type, 0, res};
+    c->eax = guest_call(c, 0x0059c380u, 4, ea) & 0xffu;
+}
+
 // a host function the game can call as a command's (or a block type's) execute function
 uint32_t fme_host_exec(FMEExecute fn, const char *name) {
     Cmd *cmd = calloc(1, sizeof *cmd);
@@ -1083,6 +1135,19 @@ void fme_init(void) {
             uint32_t e = FME_TABLE + i * FME_ENTRY;
             if (rds16(e + E_NPARAMS) && rds32(e + E_PARSE) == default_parse)
                 wrs32(e + E_PARSE, fme_vanilla_parser((uint16_t)(0x1000 + i)));
+        }
+    }
+    {
+        uint32_t mm_exec = rt_host_fn(menumode_exec_tramp, "fme_menumode_exec");
+        uint32_t mm_cond = rt_host_fn(menumode_cond_tramp, "fme_menumode_cond");
+        if (rds32(0x0118e318u + E_EXEC) == 0x005c4240u) {
+            wrs32(0x0118e318u + E_EXEC, mm_exec);
+            if (rds32(0x0118e318u + E_COND) == 0x0059c380u) wrs32(0x0118e318u + E_COND, mm_cond);
+        }
+        for (uint32_t i = 0; i < FME_OLD_COUNT; i++) {
+            uint32_t e = FME_TABLE + i * FME_ENTRY;
+            if (rds32(e + E_EXEC) == 0x005c4240u) wrs32(e + E_EXEC, mm_exec);
+            if (rds32(e + E_COND) == 0x0059c380u) wrs32(e + E_COND, mm_cond);
         }
     }
     uint32_t empty = FME_TABLE + FME_COUNT * FME_ENTRY;   // "" in the reserved block

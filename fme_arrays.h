@@ -27,6 +27,8 @@ typedef struct {
 Arr *fme_arr(uint32_t id);
 uint32_t fme_arr_new(int kind, uint8_t mod);
 void fme_arr_destroy(uint32_t id);
+void fme_arr_retain(uint32_t id);
+void fme_arr_release(uint32_t id);
 Val *fme_arr_get(uint32_t id, const Val *key);
 int fme_arr_set(uint32_t id, const Val *key, const Val *v);
 int fme_arr_erase(uint32_t id, const Val *key);

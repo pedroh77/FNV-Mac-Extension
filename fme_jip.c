@@ -5901,18 +5901,32 @@ static _Atomic unsigned listeners;
 static VCall pending[512];
 static int npending;
 static struct { uint32_t script, self, cell; } cells[256];
-static void vnv_clear_records(void);
+static uint32_t emittance_weather;
+static void vnv_clear_records(void) __attribute__((unused));
 static void vnv_clear_callbacks(void);
 static void vnv_nodes_reset(void);
+static int v_is_johnny(enum VEvent kind) {
+    return kind <= PROCESS || kind == CROSSHAIR || kind == SETTINGS_UPDATE || kind == UI_DELTA || kind == SLEEP_WAIT;
+}
 static void vnv_reset(void) {
-    vnv_clear_records();
     vnv_clear_callbacks();
     vnv_nodes_reset();
     memset(cells, 0, sizeof cells);
+    nlater = 0;
+    emittance_weather = 0;
     pthread_mutex_lock(&vmu);
-    atomic_store(&listeners, 0);
-    memset(nvhandlers, 0, sizeof nvhandlers);
     npending = 0;
+    for (int k = 0; k < V_EVENT_COUNT; k++) {
+        if (!v_is_johnny((enum VEvent)k)) continue;
+        int w = 0;
+        for (int i = 0; i < nvhandlers[k]; i++)
+            if (!(vh[k][i].flags & 1u)) vh[k][w++] = vh[k][i];
+        nvhandlers[k] = w;
+    }
+    unsigned mask = 0;
+    for (int k = 0; k < V_EVENT_COUNT; k++)
+        if (nvhandlers[k]) mask |= 1u << k;
+    atomic_store(&listeners, mask);
     pthread_mutex_unlock(&vmu);
 }
 static int vregister(const FMECall *c, double *r, enum VEvent kind, int n) {
@@ -5920,7 +5934,7 @@ static int vregister(const FMECall *c, double *r, enum VEvent kind, int n) {
     *r = 0;
     if (!fx->extract_args(c, a, n))
         return 1;
-    int johnny = kind <= PROCESS || kind == CROSSHAIR || kind == SETTINGS_UPDATE || kind == UI_DELTA || kind == SLEEP_WAIT;
+    int johnny = v_is_johnny(kind);
     uint32_t script = a[johnny].u;
     if (!script || FORM_TYPE(script) != 0x11)
         return 1;
@@ -7298,7 +7312,6 @@ void fme_sync_muzzle_light(uint32_t flash) {
 
 // External emittance. Keep the climate's explicit weather when possible.
 // During a transition only reuse the saved pointer if Sky still owns it.
-static uint32_t emittance_weather;
 uint32_t fme_emittance_weather(uint32_t weather) {
     if (weather) return emittance_weather = weather;
     uint32_t sky = rds32(0x11dea20);
@@ -7528,7 +7541,8 @@ static VTimer timers[256];
 static VCallback update_handlers[128], timer_handlers[128], click_handlers[128];
 static unsigned nupdates, ntimers, ntimer_handlers, nclick_handlers, controls_down;
 static void vnv_clear_callbacks(void) {
-    nupdates = ntimers = ntimer_handlers = nclick_handlers = controls_down = 0;
+    ntimers = 0;
+    controls_down = 0;
 }
 static int register_named(VCallback *handlers, unsigned *count, VCallback cb, int enable) {
     unsigned i = 0;
@@ -7767,7 +7781,9 @@ typedef struct {
 } NodeRequest;
 static NodeRequest nodes[128];
 static unsigned nnodes;
-static void vnv_nodes_reset(void) { nnodes = 0; }
+static void vnv_nodes_reset(void) {
+    for (unsigned i = 0; i < nnodes; i++) nodes[i].applied = 0;
+}
 static uint32_t model_tree(uint32_t f) {
     if (!ptr_ok(f)) return 0;
     if (FORM_TYPE(f) >= 58 && FORM_TYPE(f) <= 64) return nif_root(f);

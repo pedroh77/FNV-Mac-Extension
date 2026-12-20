@@ -41,12 +41,12 @@ static double num(const FMEArg *a) {
 
 // ---- the store ----
 static Arr **arrs;
-static uint32_t narrs, caparrs;
+static uint32_t narrs, caparrs, free_hint;
 Arr *fme_arr(uint32_t id) {
     return id && id <= narrs ? arrs[id - 1] : NULL;
 }
 uint32_t fme_arr_new(int kind, uint8_t mod) {
-    uint32_t i = 0;
+    uint32_t i = free_hint;
     while (i < narrs && arrs[i])
         i++;
     if (i == narrs) {
@@ -61,6 +61,7 @@ uint32_t fme_arr_new(int kind, uint8_t mod) {
     a->mod = mod;
     a->refs = 0;
     arrs[i] = a;
+    free_hint = i + 1;
     return i + 1;
 }
 uint32_t fme_arr_count(void) {
@@ -69,6 +70,16 @@ uint32_t fme_arr_count(void) {
 void fme_arr_clear_all(void) {
     for (uint32_t id = 1; id <= narrs; id++)
         fme_arr_destroy(id);
+    narrs = 0;
+    free_hint = 0;
+}
+void fme_arr_retain(uint32_t id) {
+    Arr *a = fme_arr(id);
+    if (a && a->refs >= 0) a->refs++;
+}
+void fme_arr_release(uint32_t id) {
+    Arr *a = fme_arr(id);
+    if (a && a->refs > 0 && --a->refs == 0) fme_arr_destroy(id);
 }
 Arr *fme_arr_put(uint32_t id, int kind, uint8_t mod) {   // an array under a given id (the co-save's)
     if (!id || id > 4000000 || kind < ARR_ARRAY || kind > ARR_STRINGMAP) return NULL;
@@ -83,6 +94,7 @@ Arr *fme_arr_put(uint32_t id, int kind, uint8_t mod) {   // an array under a giv
     Arr *a = calloc(1, sizeof *a);
     a->kind = kind;
     a->mod = mod;
+    a->refs = -1;
     arrs[id - 1] = a;
     return a;
 }
@@ -99,13 +111,16 @@ static Val val_copy(const Val *v) {
 void fme_arr_destroy(uint32_t id) {
     Arr *a = fme_arr(id);
     if (!a) return;
+    arrs[id - 1] = NULL;
+    if (id - 1 < free_hint) free_hint = id - 1;
     for (uint32_t i = 0; i < a->n; i++) {
+        if (a->el[i].v.type == V_ARR && a->el[i].v.arr && a->el[i].v.arr != id)
+            fme_arr_release(a->el[i].v.arr);
         fme_val_free(&a->el[i].v);
         if (a->el[i].key.type == V_STR) free(a->el[i].key.s);
     }
     free(a->el);
     free(a);
-    arrs[id - 1] = NULL;
 }
 static int key_cmp(const Arr *a, const Val *x, const Val *y) {
     if (a->kind == ARR_STRINGMAP) return strcasecmp(x->s ? x->s : "", y->s ? y->s : "");
@@ -132,17 +147,7 @@ Val *fme_arr_get(uint32_t id, const Val *key) {
     int at;
     return a && fme_arr_find(a, key, &at) ? &a->el[at].v : NULL;
 }
-int fme_arr_set(uint32_t id, const Val *key, const Val *v) {
-    Arr *a = fme_arr(id);
-    if (!a) return 0;
-    if (a->kind == ARR_ARRAY && (key->n < 0 || key->n > a->n || key->n != (double)(int64_t)key->n))
-        return 0;   // no gaps in an Array
-    int at;
-    if (fme_arr_find(a, key, &at)) {
-        fme_val_free(&a->el[at].v);
-        a->el[at].v = val_copy(v);
-        return 1;
-    }
+static void arr_insert(Arr *a, int at, const Val *key, const Val *v) {
     if (a->n == a->cap) {
         a->cap = a->cap ? a->cap * 2 : 8;
         a->el = realloc(a->el, sizeof *a->el * a->cap);
@@ -151,12 +156,30 @@ int fme_arr_set(uint32_t id, const Val *key, const Val *v) {
     a->el[at].key = val_copy(key);
     a->el[at].v = val_copy(v);
     a->n++;
+}
+int fme_arr_set(uint32_t id, const Val *key, const Val *v) {
+    Arr *a = fme_arr(id);
+    if (!a) return 0;
+    if (a->kind == ARR_ARRAY && (key->n < 0 || key->n > a->n || key->n != (double)(int64_t)key->n))
+        return 0;   // no gaps in an Array
+    int at;
+    if (fme_arr_find(a, key, &at)) {
+        uint32_t old_arr = a->el[at].v.type == V_ARR ? a->el[at].v.arr : 0;
+        if (v->type == V_ARR && v->arr) fme_arr_retain(v->arr);
+        fme_val_free(&a->el[at].v);
+        a->el[at].v = val_copy(v);
+        if (old_arr) fme_arr_release(old_arr);
+        return 1;
+    }
+    if (v->type == V_ARR && v->arr) fme_arr_retain(v->arr);
+    arr_insert(a, at, key, v);
     return 1;
 }
 int fme_arr_erase(uint32_t id, const Val *key) {
     Arr *a = fme_arr(id);
     int at;
     if (!a || !fme_arr_find(a, key, &at)) return 0;
+    uint32_t old_arr = a->el[at].v.type == V_ARR ? a->el[at].v.arr : 0;
     fme_val_free(&a->el[at].v);
     if (a->el[at].key.type == V_STR) free(a->el[at].key.s);
     memmove(&a->el[at], &a->el[at + 1], sizeof *a->el * (a->n - (uint32_t)at - 1));
@@ -164,13 +187,15 @@ int fme_arr_erase(uint32_t id, const Val *key) {
     if (a->kind == ARR_ARRAY)
         for (uint32_t i = (uint32_t)at; i < a->n; i++)
             a->el[i].key.n = i;   // renumber
+    if (old_arr) fme_arr_release(old_arr);
     return 1;
 }
 void fme_arr_push(uint32_t id, const Val *v) {
     Arr *a = fme_arr(id);
     if (!a) return;
+    if (v->type == V_ARR && v->arr) fme_arr_retain(v->arr);
     Val k = {.type = V_NUM, .n = a->n};
-    fme_arr_set(id, &k, v);
+    arr_insert(a, (int)a->n, &k, v);
 }
 static void push_form(uint32_t id, uint32_t form) {
     Val v = {.type = V_FORM, .form = form ? FORM_ID(form) : 0};

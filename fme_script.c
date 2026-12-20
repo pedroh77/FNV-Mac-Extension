@@ -210,6 +210,7 @@ static void scan_plugin(const char *path, int self) {
 }
 static void build_edids(void) {
     if (nedids) return;
+    if (!fx) fx = fme_api();
     uint32_t d = rds32(FNV_DATA_HANDLER);
     if (!d) return;
     for (uint32_t i = 0; i < rds32(d + 0x218) && i < 255; i++) {
@@ -1140,6 +1141,9 @@ uint32_t fme_compile_lambda(uint32_t parent_cd, const char *text, uint32_t *len)
     wrs32(cd + 0x2c, rds32(parent_cd + 0x2c));
     wrs32(cd + 0x34, rds32(parent_cd + 0x34));
     wrs32(cd + 0x38, rds32(parent_cd + 0x38));
+    // ScriptCompiler::Compile (0x5aeb90) reloads cd+0x34 and cd+0x38..0x39 from s2->info (+0x24, +0x28).
+    wrs32(s2 + 0x24, rds32(parent_cd + 0x34));
+    wrs32(s2 + 0x28, rds32(parent_cd + 0x38));
     memcpy(gp(cd + 0x3c), gp(parent_cd + 0x3c), 16);
     uint32_t jump = rds32(0x011cadbcu);   // the compiler's note of the begin block being compiled
     uint32_t a[2] = {s2, cd};

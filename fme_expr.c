@@ -281,8 +281,13 @@ static EV assign(Ctx *x, EV *target, EV v) {
             else
                 wrsd(target->var + 8, fme_str_new(s, x->mod));
             free(s);
-        } else if (target->vt == 3)
-            wrsd(target->var + 8, v.t == T_ARR ? v.arr : 0);
+        } else if (target->vt == 3) {
+            uint32_t old_id = (uint32_t)rdsd(target->var + 8);
+            uint32_t new_id = v.t == T_ARR ? v.arr : 0;
+            if (new_id) fme_arr_retain(new_id);
+            wrsd(target->var + 8, new_id);
+            if (old_id) fme_arr_release(old_id);
+        }
         else
             wrsd(target->var + 8, target->vt == 1 ? floor(to_num(&v)) : to_num(&v));
         break;
@@ -2954,6 +2959,12 @@ void fme_delayed_frame(double seconds, int menu) {
     for (int k = 0; k < 6; k++)
         delayed_pass(order[k], seconds, menu, paused);
 }
+static void fme_delayed_clear(void) {
+    for (int i = 0; i < ndelayed; i++)
+        for (int k = 0; k < delayed[i].na; k++)
+            ev_free(&delayed[i].args[k]);
+    ndelayed = 0;
+}
 
 // ---- arrays with functions (xNVSE's ar_Filter family), as seen on Windows ----
 // The function gets each element wrapped in an array of its own, [value]: scripts read it with *x or x[0].
@@ -4288,6 +4299,7 @@ void fme_nvse_game_event(CPU *c, int which, uint32_t a, uint32_t b) {
     if (which == 0) {
         void fme_nosave_reset(void);
         fme_nosave_reset();   // ToggleDisableSaves starts over (fme_jip.c)
+        fme_delayed_clear();
     }
     if (which < 4) {
         hook_event_send(c, plain[which], NULL, 0);
@@ -4585,6 +4597,7 @@ void fme_events_on_load(void) {
     for (int i = 0; i < nhandlers; i++)
         if (handlers[i].alt) handlers[i].removed = 1;
     handlers_changed();
+    fme_delayed_clear();
 }
 
 // ---- the game's events ----
