@@ -292,8 +292,9 @@ typedef struct {
 } IniVal;
 static IniVal *ini;
 static int nini, cini;
-static char ini_loaded[32][128];
+static char ini_loaded[128][128];
 static int nloaded;
+static int stewie_overrides_loaded;
 static void ini_path(const char *file, char *out, size_t n) {
     snprintf(out, n, "%s/Data/Config/%s", rt_game_dir, file);
 }
@@ -314,15 +315,20 @@ static IniVal *ini_find(const char *file, const char *sec, const char *key, int 
     v->val = calloc(256, 1);
     return v;
 }
-static void ini_load(const char *file) {
-    for (int i = 0; i < nloaded; i++)
-        if (!strcasecmp(ini_loaded[i], file)) return;
-    if (nloaded < 32) snprintf(ini_loaded[nloaded++], 128, "%s", file);
-    char p[1500], *line = NULL, sec[64] = "";
+static void ini_resolve_path(const char *file, char *out, size_t n) {
+    char norm[128];
+    size_t i = 0;
+    for (; file[i] && i + 1 < sizeof norm; i++) norm[i] = file[i] == '\\' ? '/' : file[i];
+    norm[i] = 0;
+    if (!strncmp(norm, "../", 3) && !strstr(norm + 3, ".."))
+        snprintf(out, n, "%s/Data/%s", rt_game_dir, norm + 3);
+    else
+        ini_path(norm, out, n);
+}
+static void ini_load_file_into(const char *key_file, const char *disk_path) {
+    char *line = NULL, sec[64] = "";
     size_t capacity = 0;
-    if (!strncmp(file, "../", 3) && !strstr(file + 3, "..")) snprintf(p, sizeof p, "%s/Data/%s", rt_game_dir, file + 3);
-    else ini_path(file, p, sizeof p);
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(disk_path, "r");
     if (!f) return;
     while (getline(&line, &capacity, f) >= 0) {
         char *s = line;
@@ -350,7 +356,7 @@ static void ini_load(const char *file) {
         if (cm) *cm = 0;
         for (char *e = v + strlen(v) - 1; e >= v && (*e == ' ' || *e == '\t'); e--)
             *e = 0;
-        IniVal *entry = ini_find(file, sec, k, 1);
+        IniVal *entry = ini_find(key_file, sec, k, 1);
         size_t n = strlen(v) + 1;
         if (n > 256) {
             char *long_value = realloc(entry->val, n);
@@ -362,18 +368,41 @@ static void ini_load(const char *file) {
     free(line);
     fclose(f);
 }
-static void ini_save(const char *file) {
+static void ini_load(const char *file) {
+    for (int i = 0; i < nloaded; i++)
+        if (!strcasecmp(ini_loaded[i], file)) return;
+    if (nloaded < 128) snprintf(ini_loaded[nloaded++], 128, "%s", file);
     char p[1500];
-    ini_path(file, p, sizeof p);
+    ini_resolve_path(file, p, sizeof p);
+    ini_load_file_into(file, p);
+}
+static int ini_save(const char *file) {
+    char p[1500];
+    ini_resolve_path(file, p, sizeof p);
     FILE *f = fopen(p, "w");
     if (!f) {
-        char d[1400];
-        snprintf(d, sizeof d, "%s/Data/Config", rt_game_dir);
-        extern int mkdir(const char *, unsigned short);
-        mkdir(d, 0755);
-        f = fopen(p, "w");
+        char dir[1500];
+        snprintf(dir, sizeof dir, "%s", p);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = 0;
+            size_t base = strlen(rt_game_dir);
+            while (base > 1 && rt_game_dir[base - 1] == '/') base--;
+            char *q = dir;
+            if (base && !strncmp(dir, rt_game_dir, base) && (dir[base] == 0 || dir[base] == '/'))
+                q = dir + base;
+            while ((q = strchr(q + 1, '/')) != NULL) {
+                *q = 0;
+                mkdir(dir, 0755);
+                *q = '/';
+            }
+            mkdir(dir, 0755);
+            f = fopen(p, "w");
+        } else {
+            f = fopen(p, "w");
+        }
     }
-    if (!f) return;
+    if (!f) return 0;
     char done[64][64];
     int nd = 0;
     for (int i = 0; i < nini; i++) {
@@ -390,6 +419,7 @@ static void ini_save(const char *file) {
         fprintf(f, "\n");
     }
     fclose(f);
+    return 1;
 }
 // "Section:Key" and the file (default: the calling plugin's name with .ini)
 static IniVal *ini_arg(const FMECall *c, const char *path, const FMEArg *file, int make, char *fname, size_t fn) {
@@ -926,7 +956,7 @@ static int c_injectxml(const FMECall *c, double *r) {   // InjectUIXML "tile pat
 }
 
 typedef struct {
-    char prefab[160], menu[64];
+    char prefab[160], menu[128], elem[64];
 } Prefab;
 static Prefab *prefabs;
 static int prefab_capacity;
@@ -941,6 +971,102 @@ static int plugin_loaded(const char *name) {
         if (f && !strcasecmp((const char *)gp(f + 0x20), name)) return 1;
     }
     return 0;
+}
+static const char *uio_ws(const char *s) { while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++; return s; }
+static int uio_ieq_n(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n) == 0; }
+static int uio_has_suffix_ci(const char *s, size_t n, const char *suf) {
+    size_t m = strlen(suf);
+    return n >= m && !strncasecmp(s + n - m, suf, m);
+}
+static int uio_atom_eval(const char *tok, size_t n) {
+    while (n && (tok[n - 1] == ' ' || tok[n - 1] == '\t' || tok[n - 1] == '\r' || tok[n - 1] == '\n')) n--;
+    while (n && (*tok == ' ' || *tok == '\t' || *tok == '\r' || *tok == '\n')) { tok++; n--; }
+    if (n == 0) return 0;
+    if ((n == 4 && uio_ieq_n(tok, "true", 4))) return 1;
+    if ((n == 5 && uio_ieq_n(tok, "false", 5))) return 0;
+    if (n == 4 && uio_ieq_n(tok, "vui+", 4)) return plugin_loaded("Vanilla UI Plus.esp");
+    if ((n == 4 && uio_ieq_n(tok, "darn", 4)) || (n == 6 && uio_ieq_n(tok, "darnui", 6)))
+        return plugin_loaded("DarNifiedUINV.esp") || plugin_loaded("DarNifiedUINV.esm");
+    if (tok[0] == '#') {
+        const char *rel = tok + 1;
+        size_t rn = n - 1;
+        while (rn && (*rel == ' ' || *rel == '\t')) { rel++; rn--; }
+        if (rn == 0) return 0;
+        char norm[512];
+        size_t j = 0;
+        for (size_t i = 0; i < rn && j + 1 < sizeof norm; i++) norm[j++] = rel[i] == '\\' ? '/' : rel[i];
+        norm[j] = 0;
+        char p[1500];
+        if (!strncmp(norm, "../../", 6)) {
+            if (strstr(norm + 6, "..")) return 0;
+            snprintf(p, sizeof p, "%s/Data/%s", rt_game_dir, norm + 6);
+        } else if (!strncmp(norm, "../", 3)) {
+            if (strstr(norm + 3, "..")) return 0;
+            snprintf(p, sizeof p, "%s/Data/Menus/%s", rt_game_dir, norm + 3);
+        } else {
+            if (strstr(norm, "..")) return 0;
+            snprintf(p, sizeof p, "%s/Data/Menus/Prefabs/%s", rt_game_dir, norm);
+        }
+        FILE *f = fopen(p, "rb");
+        if (f) { fclose(f); return 1; }
+        return 0;
+    }
+    if (uio_has_suffix_ci(tok, n, ".esp") || uio_has_suffix_ci(tok, n, ".esm")) {
+        char name[256];
+        size_t m = n < sizeof name - 1 ? n : sizeof name - 1;
+        memcpy(name, tok, m);
+        name[m] = 0;
+        return plugin_loaded(name);
+    }
+    return 0;
+}
+static int uio_parse_or(const char **pp);
+static int uio_parse_primary(const char **pp) {
+    const char *p = uio_ws(*pp);
+    if (*p == '!') { p++; int v = uio_parse_primary(&p); *pp = p; return !v; }
+    if (*p == '(') {
+        p++;
+        int v = uio_parse_or(&p);
+        p = uio_ws(p);
+        if (*p == ')') p++;
+        *pp = p;
+        return v;
+    }
+    const char *start = p;
+    while (*p && *p != '&' && *p != '|' && *p != ')' ) p++;
+    /* trim trailing spaces from token end */
+    const char *end = p;
+    *pp = p;
+    return uio_atom_eval(start, (size_t)(end - start));
+}
+static int uio_parse_and(const char **pp) {
+    int v = uio_parse_primary(pp);
+    for (;;) {
+        const char *p = uio_ws(*pp);
+        if (p[0] == '&' && p[1] == '&') { p += 2; *pp = p; int r = uio_parse_primary(pp); v = v && r; }
+        else break;
+    }
+    return v;
+}
+static int uio_parse_or(const char **pp) {
+    int v = uio_parse_and(pp);
+    for (;;) {
+        const char *p = uio_ws(*pp);
+        if (p[0] == '|' && p[1] == '|') { p += 2; *pp = p; int r = uio_parse_and(pp); v = v || r; }
+        else break;
+    }
+    return v;
+}
+static int uio_cond_eval(const char *expr) {
+    const char *p = expr ? expr : "";
+    return uio_parse_or(&p);
+}
+static char *uio_trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+    *e = 0;
+    return s;
 }
 static void prefabs_read(void) {
     nprefabs = 0;
@@ -957,14 +1083,25 @@ static void prefabs_read(void) {
             FILE *f = fopen(p, "r");
             if (!f) continue;
             while (fgets(line, sizeof line, f)) {
-                line[strcspn(line, "\r\n")] = 0;
-                char *sep = strstr(line, "::");
-                if (!sep) continue;
-                if (!fgets(cond, sizeof cond, f)) cond[0] = 0;
-                cond[strcspn(cond, "\r\n")] = 0;
-                int ok = !strcasecmp(cond, "true") ||
-                         (strlen(cond) > 4 && cond[strlen(cond) - 4] == '.' && plugin_loaded(cond));
-                if (!ok) continue;
+                char *s = uio_trim(line);
+                if (!*s || *s == ';') continue;
+                char *sep1 = strstr(s, "::");
+                if (!sep1) continue;
+                *sep1 = 0;
+                char *pref = uio_trim(s);
+                char *target = sep1 + 2;
+                char *elem = "";
+                char *sep2 = strstr(target, "::");
+                if (sep2) { *sep2 = 0; elem = uio_trim(sep2 + 2); }
+                target = uio_trim(target);
+                cond[0] = 0;
+                while (fgets(cond, sizeof cond, f)) {
+                    char *c = uio_trim(cond);
+                    if (*c && *c != ';') { memmove(cond, c, strlen(c) + 1); break; }
+                    cond[0] = 0;
+                }
+                if (!cond[0]) continue;
+                if (!uio_cond_eval(cond)) continue;
                 if (nprefabs == prefab_capacity) {
                     if (prefab_capacity >= 65536) {
                         fx->log("menu extensions: too many prefab entries");
@@ -983,12 +1120,13 @@ static void prefabs_read(void) {
                     prefabs = more;
                     prefab_capacity = cap;
                 }
-                *sep = 0;
                 Prefab *pf = &prefabs[nprefabs++];
-                for (char *q = line; *q; q++)
-                    if (*q == '\\') *q = '/';
-                snprintf(pf->prefab, sizeof pf->prefab, "%s", line);
-                snprintf(pf->menu, sizeof pf->menu, "%s", sep + 2);
+                memset(pf, 0, sizeof *pf);
+                for (char *q = pref; *q; q++) if (*q == '\\') *q = '/';
+                for (char *q = target; *q; q++) if (*q == '\\') *q = '/';
+                snprintf(pf->prefab, sizeof pf->prefab, "%s", pref);
+                snprintf(pf->menu, sizeof pf->menu, "%s", target);
+                snprintf(pf->elem, sizeof pf->elem, "%s", elem);
             }
             fclose(f);
         }
@@ -1014,19 +1152,424 @@ static void prefabs_read(void) {
             }
             if (nprefabs < prefab_capacity) {
                 Prefab *pf = &prefabs[nprefabs++];
+                memset(pf, 0, sizeof *pf);
                 snprintf(pf->prefab, sizeof pf->prefab, "MCM/MCM.xml");
                 snprintf(pf->menu, sizeof pf->menu, "StartMenu");
+                pf->elem[0] = 0;
             }
         }
     }
     if (nprefabs) fx->log("menu extensions: %d prefabs listed in Data/uio", nprefabs);
 }
+static const char *xml_skip_ws(const char *p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++; return p; }
+static const char *xml_skip_comment_or_pi(const char *p, const char *end) {
+    if (p + 4 <= end && !memcmp(p, "<!--", 4)) {
+        const char *q = p + 4;
+        while (q + 3 <= end && memcmp(q, "-->", 3)) q++;
+        return q + 3 <= end ? q + 3 : end;
+    }
+    if (p + 2 <= end && !memcmp(p, "<?", 2)) {
+        const char *q = p + 2;
+        while (q + 2 <= end && memcmp(q, "?>", 2)) q++;
+        return q + 2 <= end ? q + 2 : end;
+    }
+    return NULL;
+}
+static int xml_is_name_char(int c) { return isalnum((unsigned char)c) || c == '_' || c == ':' || c == '-' || c == '.'; }
+static const char *xml_tag_name_end(const char *p, const char *end) {
+    const char *q = p;
+    while (q < end && xml_is_name_char(*q)) q++;
+    return q;
+}
+static const char *xml_tag_end(const char *p, const char *end) {
+    char quote = 0;
+    for (; p < end; p++) {
+        if (quote) {
+            if (*p == quote) quote = 0;
+        } else if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if (*p == '>') {
+            return p;
+        }
+    }
+    return NULL;
+}
+static int xml_tag_self_closing(const char *tag, const char *gt) {
+    for (const char *p = gt - 1; p > tag; p--) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        return *p == '/';
+    }
+    return 0;
+}
+static int xml_attr_has_name_ci(const char *attrs, size_t attrs_len, const char *name, const char *want) {
+    const char *p = attrs, *end = attrs + attrs_len;
+    size_t want_len = strlen(want);
+    while (p < end) {
+        while (p < end && !xml_is_name_char(*p)) p++;
+        const char *ns = p;
+        while (p < end && xml_is_name_char(*p)) p++;
+        size_t nl = (size_t)(p - ns);
+        const char *q = xml_skip_ws(p);
+        if (q >= end || *q != '=') { p = q; continue; }
+        q = xml_skip_ws(q + 1);
+        if (q >= end || (*q != '"' && *q != '\'')) { p = q; continue; }
+        char quote = *q++;
+        const char *vs = q;
+        while (q < end && *q != quote) q++;
+        size_t vl = (size_t)(q - vs);
+        if (q < end) q++;
+        if (nl == strlen(name) && !strncasecmp(ns, name, nl) && vl == want_len && !strncasecmp(vs, want, vl)) return 1;
+        p = q;
+    }
+    return 0;
+}
+static int xml_get_attr_ci(const char *attrs, size_t attrs_len, const char *name, char *out, size_t outn) {
+    const char *p = attrs, *end = attrs + attrs_len;
+    while (p < end) {
+        while (p < end && !xml_is_name_char(*p)) p++;
+        const char *ns = p;
+        while (p < end && xml_is_name_char(*p)) p++;
+        size_t nl = (size_t)(p - ns);
+        const char *q = xml_skip_ws(p);
+        if (q >= end || *q != '=') { p = q; continue; }
+        q = xml_skip_ws(q + 1);
+        if (q >= end || (*q != '"' && *q != '\'')) { p = q; continue; }
+        char quote = *q++;
+        const char *vs = q;
+        while (q < end && *q != quote) q++;
+        size_t vl = (size_t)(q - vs);
+        if (q < end) q++;
+        if (nl == strlen(name) && !strncasecmp(ns, name, nl)) {
+            size_t m = vl < outn - 1 ? vl : outn - 1;
+            memcpy(out, vs, m); out[m] = 0;
+            return 1;
+        }
+        p = q;
+    }
+    return 0;
+}
+static const char *xml_find_matching_close(const char *xml, size_t len, size_t start_after_open, const char *tag, size_t tag_len) {
+    int depth = 1;
+    const char *p = xml + start_after_open, *end = xml + len;
+    while (p < end) {
+        if (*p != '<') { p++; continue; }
+        const char *skip = xml_skip_comment_or_pi(p, end);
+        if (skip) { p = skip; continue; }
+        if (p + 2 <= end && p[1] == '!') {
+            const char *gt = xml_tag_end(p + 2, end);
+            p = gt ? gt + 1 : end;
+            continue;
+        }
+        if (p + 2 <= end && p[1] == '/') {
+            const char *ns = p + 2;
+            const char *ne = xml_tag_name_end(ns, end);
+            const char *gt = xml_tag_end(ne, end);
+            if (!gt) return NULL;
+            if ((size_t)(ne - ns) == tag_len && !strncasecmp(ns, tag, tag_len)) {
+                depth--;
+                if (depth == 0) return p;
+            }
+            p = gt + 1;
+            continue;
+        }
+        const char *ns = p + 1;
+        if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+        const char *ne = xml_tag_name_end(ns, end);
+        const char *gt = xml_tag_end(ne, end);
+        if (!gt) return NULL;
+        if ((size_t)(ne - ns) == tag_len && !strncasecmp(ns, tag, tag_len) && !xml_tag_self_closing(p, gt)) depth++;
+        p = gt + 1;
+    }
+    return NULL;
+}
+static char *fme_xml_inject_into(const char *xml, size_t len, const char *elem, const char *payload, size_t payload_len, size_t *out_len) {
+    size_t pos = (size_t)-1;
+    const char *end = xml + len;
+    if (elem && elem[0]) {
+        const char *p = xml;
+        while (p < end) {
+            if (*p != '<') { p++; continue; }
+            const char *skip = xml_skip_comment_or_pi(p, end);
+            if (skip) { p = skip; continue; }
+            if (p + 2 <= end && p[1] == '!') {
+                const char *gt = xml_tag_end(p + 2, end);
+                p = gt ? gt + 1 : end;
+                continue;
+            }
+            if (p + 2 <= end && (p[1] == '/' || p[1] == '?')) { p++; continue; }
+            const char *ns = p + 1;
+            if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+            const char *ne = xml_tag_name_end(ns, end);
+            const char *gt = xml_tag_end(ne, end);
+            if (!gt) break;
+            if (!xml_tag_self_closing(p, gt) && xml_attr_has_name_ci(ne, (size_t)(gt - ne), "name", elem)) {
+                const char *close = xml_find_matching_close(xml, len, (size_t)(gt + 1 - xml), ns, (size_t)(ne - ns));
+                if (close) { pos = (size_t)(close - xml); break; }
+            }
+            p = gt + 1;
+        }
+        if (pos == (size_t)-1) return NULL;
+    } else {
+        const char *last_close = NULL, *p = xml;
+        while (p < end) {
+            if (*p != '<') { p++; continue; }
+            const char *skip = xml_skip_comment_or_pi(p, end);
+            if (skip) { p = skip; continue; }
+            if (p + 2 <= end && p[1] == '!') {
+                const char *gt = xml_tag_end(p + 2, end);
+                p = gt ? gt + 1 : end;
+                continue;
+            }
+            if (p + 2 <= end && p[1] == '/') {
+                const char *ns = p + 2, *ne = xml_tag_name_end(ns, end);
+                const char *gt = xml_tag_end(ne, end);
+                if ((size_t)(ne - ns) == 4 && !strncasecmp(ns, "menu", 4)) last_close = p;
+                p = gt ? gt + 1 : end;
+                continue;
+            }
+            if (p + 2 <= end && p[1] == '?') { p++; continue; }
+            const char *ns = p + 1;
+            if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+            const char *ne = xml_tag_name_end(ns, end);
+            const char *gt = xml_tag_end(ne, end);
+            if (!gt) break;
+            p = gt + 1;
+        }
+        if (last_close) pos = (size_t)(last_close - xml);
+        if (pos == (size_t)-1) {
+            p = xml;
+            while (p < end) {
+                if (*p != '<') { p++; continue; }
+                const char *skip = xml_skip_comment_or_pi(p, end);
+                if (skip) { p = skip; continue; }
+                if (p + 2 <= end && (p[1] == '/' || p[1] == '!' || p[1] == '?')) { p++; continue; }
+                const char *ns = p + 1;
+                if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+                const char *ne = xml_tag_name_end(ns, end);
+                const char *gt = xml_tag_end(ne, end);
+                if (!gt) break;
+                if (!xml_tag_self_closing(p, gt)) {
+                    const char *close = xml_find_matching_close(xml, len, (size_t)(gt + 1 - xml), ns, (size_t)(ne - ns));
+                    if (close) pos = (size_t)(close - xml);
+                }
+                break;
+            }
+            if (pos == (size_t)-1) pos = len;
+        }
+    }
+    char *out = malloc(len + payload_len + 2);
+    if (!out) return NULL;
+    memcpy(out, xml, pos);
+    memcpy(out + pos, payload, payload_len);
+    out[pos + payload_len] = '\n';
+    memcpy(out + pos + payload_len + 1, xml + pos, len - pos);
+    out[len + payload_len + 1] = 0;
+    if (out_len) *out_len = len + payload_len + 1;
+    return out;
+}
+#define FNV_MENU_GETXML 0x00a1c9b0u    // Menu::GetXML(name, 0) (cdecl): {length, text}
+#define FNV_XML_INCLUDES 0x00a02d40u   // Tile::InsertIncludedFiles(file) (cdecl)
+static char *fme_read_file_all(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long fl = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fl < 0) { fclose(f); return NULL; }
+    char *buf = malloc((size_t)fl + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)fl, f);
+    buf[got] = 0;
+    fclose(f);
+    if (out_len) *out_len = got;
+    return buf;
+}
+static char *fme_read_prefab_loose(const char *rel, size_t *out_len) {
+    char path[1700];
+    snprintf(path, sizeof path, "%s/Data/menus/prefabs/%s", rt_game_dir, rel);
+    char *buf = fme_read_file_all(path, out_len);
+    if (buf) return buf;
+    snprintf(path, sizeof path, "%s/Data/Menus/Prefabs/%s", rt_game_dir, rel);
+    return fme_read_file_all(path, out_len);
+}
+static char *fme_read_prefab_via_game(CPU *c, const char *rel, size_t *out_len) {
+    if (!c || !fx) return NULL;
+    char relmenu[256];
+    snprintf(relmenu, sizeof relmenu, "Data\\Menus\\Prefabs\\%s", rel);
+    for (char *q = relmenu; *q; q++) if (*q == '/') *q = '\\';
+    uint32_t gname = gstrdup(relmenu);
+    if (!gname) return NULL;
+    CPU saved = *c;
+    uint32_t pga[2] = {gname, 0}, pfile = fx->call(FNV_MENU_GETXML, 2, pga);
+    if (pfile) fx->call(FNV_XML_INCLUDES, 1, &pfile);
+    *c = saved;
+    uint32_t plen = pfile ? rds32(pfile) : 0, ptext = pfile ? rds32(pfile + 4) : 0;
+    char *buf = NULL;
+    if (plen && ptext) {
+        buf = malloc((size_t)plen + 1);
+        if (buf) {
+            memcpy(buf, gp(ptext), plen);
+            buf[plen] = 0;
+            if (out_len) *out_len = plen;
+        }
+    }
+    gfree(gname);
+    return buf;
+}
+static char *fme_xml_expand_at(CPU *c, const char *xml, size_t len, const char *self_target, int depth, size_t *out_len, int *applied) {
+    if (applied) *applied = 0;
+    if (depth > 8) return NULL;
+    int has_at = 0;
+    for (int i = 0; i < nprefabs; i++) if (prefabs[i].menu[0] == '@') { has_at = 1; break; }
+    if (!has_at) return NULL;
+    char *cur = malloc(len + 1);
+    if (!cur) return NULL;
+    memcpy(cur, xml, len);
+    cur[len] = 0;
+    size_t cur_len = len;
+    int changed = 0;
+
+    if (self_target && self_target[0]) {
+        for (int i = 0; i < nprefabs; i++) {
+            if (strcasecmp(prefabs[i].menu, self_target)) continue;
+            size_t got = 0;
+            char *raw = fme_read_prefab_loose(prefabs[i].prefab, &got);
+            if (!raw) continue;
+            char selfbuf[320];
+            snprintf(selfbuf, sizeof selfbuf, "@Prefabs/%s", prefabs[i].prefab);
+            int sub_applied = 0;
+            size_t exp_len = 0;
+            char *expanded = fme_xml_expand_at(c, raw, got, selfbuf, depth + 1, &exp_len, &sub_applied);
+            const char *src_buf = expanded ? expanded : raw;
+            size_t src_len = expanded ? exp_len : got;
+            size_t new_len = 0;
+            char *next = fme_xml_inject_into(cur, cur_len, prefabs[i].elem, src_buf, src_len, &new_len);
+            if (next) { free(cur); cur = next; cur_len = new_len; changed = 1; }
+            free(expanded);
+            free(raw);
+        }
+    }
+
+    /* Step B: expand <include ... src="..."/> */
+    size_t pos = 0;
+    while (pos < cur_len) {
+        if (cur[pos] != '<') { pos++; continue; }
+        const char *skip = xml_skip_comment_or_pi(cur + pos, cur + cur_len);
+        if (skip) { pos = (size_t)(skip - cur); continue; }
+        if (pos + 2 <= cur_len && cur[pos + 1] == '!') {
+            const char *gt = xml_tag_end(cur + pos + 2, cur + cur_len);
+            pos = gt ? (size_t)(gt - cur) + 1 : cur_len;
+            continue;
+        }
+        if (pos + 9 > cur_len || strncasecmp(cur + pos, "<include", 8) || xml_is_name_char((unsigned char)cur[pos + 8])) { pos++; continue; }
+        const char *gt = xml_tag_end(cur + pos + 8, cur + cur_len);
+        if (!gt) break;
+        char src[512];
+        if (!xml_get_attr_ci(cur + pos + 8, (size_t)(gt - (cur + pos + 8)), "src", src, sizeof src)) { pos = (size_t)(gt - cur) + 1; continue; }
+        for (char *q = src; *q; q++) if (*q == '\\') *q = '/';
+        char inc_target[600];
+        const char *rel = src;
+        if (!strncasecmp(src, "Prefabs/", 8)) { snprintf(inc_target, sizeof inc_target, "@%s", src); rel = src + 8; }
+        else { snprintf(inc_target, sizeof inc_target, "@Prefabs/%s", src); rel = src; }
+        size_t got = 0;
+        char *inc_buf = fme_read_prefab_loose(rel, &got);
+        if (!inc_buf) inc_buf = fme_read_prefab_via_game(c, rel, &got);
+        char *expanded = NULL;
+        size_t exp_len = 0;
+        int sub_applied = 0;
+        if (inc_buf) {
+            expanded = fme_xml_expand_at(c, inc_buf, got, inc_target, depth + 1, &exp_len, &sub_applied);
+        }
+        int do_replace = sub_applied || (self_target != NULL);
+        if (do_replace) {
+            const char *rep = NULL; size_t rep_len = 0;
+            if (expanded) { rep = expanded; rep_len = exp_len; }
+            else if (inc_buf) { rep = inc_buf; rep_len = got; }
+            if (rep) {
+                size_t before = pos;
+                size_t after = (size_t)(gt - cur) + 1;
+                size_t new_len = cur_len - (after - before) + rep_len;
+                char *next = malloc(new_len + 1);
+                if (next) {
+                    memcpy(next, cur, before);
+                    memcpy(next + before, rep, rep_len);
+                    memcpy(next + before + rep_len, cur + after, cur_len - after);
+                    next[new_len] = 0;
+                    free(cur);
+                    cur = next; cur_len = new_len;
+                    if (sub_applied) changed = 1;
+                    pos = before + rep_len;
+                    free(expanded);
+                    free(inc_buf);
+                    continue;
+                }
+            }
+        }
+        if (sub_applied) changed = 1;
+        free(expanded);
+        free(inc_buf);
+        pos = (size_t)(gt - cur) + 1;
+    }
+
+    if (!changed && depth == 0 && !self_target) { free(cur); return NULL; }
+    if (applied) *applied = changed;
+    if (out_len) *out_len = cur_len;
+    return cur;
+}
+
 // hooks.txt, Tile::ParseFile's entry (name, data, size; cdecl). When the game is about to read a menu's XML file, the
 // prefabs listed for that menu are put inside it, before its closing tag, as UIO's include lines would: the menu's
 // text is fetched the way the function would (Menu::GetXML, then the game's own includes), the prefab files are
 // added, and the function is handed the result as its in-memory data.
-#define FNV_MENU_GETXML 0x00a1c9b0u    // Menu::GetXML(name, 0) (cdecl): {length, text}
-#define FNV_XML_INCLUDES 0x00a02d40u   // Tile::InsertIncludedFiles(file) (cdecl)
+static char *fme_xml_expand_remaining_includes(CPU *c, char *xml, size_t *len_io) {
+    char *cur = xml;
+    size_t cur_len = *len_io;
+    size_t pos = 0;
+    int expansions = 0;
+    while (pos < cur_len) {
+        if (cur[pos] != '<') { pos++; continue; }
+        const char *skip = xml_skip_comment_or_pi(cur + pos, cur + cur_len);
+        if (skip) { pos = (size_t)(skip - cur); continue; }
+        if (pos + 2 <= cur_len && cur[pos + 1] == '!') {
+            const char *gt = xml_tag_end(cur + pos + 2, cur + cur_len);
+            pos = gt ? (size_t)(gt - cur) + 1 : cur_len;
+            continue;
+        }
+        if (pos + 9 > cur_len || strncasecmp(cur + pos, "<include", 8) || xml_is_name_char((unsigned char)cur[pos + 8])) { pos++; continue; }
+        const char *gt = xml_tag_end(cur + pos + 8, cur + cur_len);
+        if (!gt) break;
+        char src[512];
+        if (!xml_get_attr_ci(cur + pos + 8, (size_t)(gt - (cur + pos + 8)), "src", src, sizeof src)) { pos = (size_t)(gt - cur) + 1; continue; }
+        for (char *q = src; *q; q++) if (*q == '\\') *q = '/';
+        const char *rel = !strncasecmp(src, "Prefabs/", 8) ? src + 8 : src;
+        if (++expansions > 256) break;
+        size_t got = 0;
+        char *inc_buf = fme_read_prefab_loose(rel, &got);
+        if (!inc_buf) inc_buf = fme_read_prefab_via_game(c, rel, &got);
+        if (inc_buf) {
+            size_t before = pos;
+            size_t after = (size_t)(gt - cur) + 1;
+            size_t new_len = cur_len - (after - before) + got;
+            char *next = malloc(new_len + 1);
+            if (next) {
+                memcpy(next, cur, before);
+                memcpy(next + before, inc_buf, got);
+                memcpy(next + before + got, cur + after, cur_len - after);
+                next[new_len] = 0;
+                free(cur);
+                cur = next; cur_len = new_len;
+                pos = before;
+                free(inc_buf);
+                continue;
+            }
+            free(inc_buf);
+        }
+        pos = (size_t)(gt - cur) + 1;
+    }
+    *len_io = cur_len;
+    return cur;
+}
+
 void fme_menu_xml(CPU *c) {
     uint32_t name = rds32(c->esp + 4);
     if (!name || rds32(c->esp + 8)) return;
@@ -1040,10 +1583,9 @@ void fme_menu_xml(CPU *c) {
     }   // the last menu's text: parsed by now
     CPU saved = *c;
     uint32_t ga[2] = {name, 0}, file = fx->call(FNV_MENU_GETXML, 2, ga);
-    if (file) fx->call(FNV_XML_INCLUDES, 1, &file);
-    *c = saved;
     uint32_t len = file ? rds32(file) : 0, text = file ? rds32(file + 4) : 0;
-    if (!len || !text) return;
+    if (!len || !text) { *c = saved; return; }
+    *c = saved;
     const char *t = gp(text);
     // which menu this is: <menu name="...">
     const char *m = NULL;
@@ -1053,103 +1595,107 @@ void fme_menu_xml(CPU *c) {
             break;
         }
     const char *q = m ? memchr(m, '"', len - (size_t)(m - t)) : NULL;
-    if (!q) return;
+    if (!q) { *c = saved; return; }
     char menu[64];
     size_t ml = 0;
     for (q++; q < t + len && *q != '"' && ml < 63; q++)
         menu[ml++] = *q;
     menu[ml] = 0;
-    long close = -1;
-    for (long i = (long)len - 7; i >= 0; i--)
-        if (!strncasecmp(t + i, "</menu>", 7)) {
-            close = i;
-            break;
+
+    int has_at = 0;
+    for (int i = 0; i < nprefabs; i++) if (prefabs[i].menu[0] == '@') { has_at = 1; break; }
+
+    char *work = malloc((size_t)len + 1);
+    if (!work) { *c = saved; return; }
+    memcpy(work, t, len);
+    work[len] = 0;
+    size_t work_len = len;
+    int at_applied = 0;
+
+    if (has_at && strcasestr(work, "<include")) {
+        size_t exp_len = 0;
+        int applied = 0;
+        char *expanded = fme_xml_expand_at(c, work, work_len, NULL, 0, &exp_len, &applied);
+        if (expanded && applied) {
+            free(work);
+            work = expanded;
+            work_len = exp_len;
+            at_applied = 1;
+        } else {
+            free(expanded);
         }
-    if (close < 0) return;
-    char *add = NULL;
-    size_t al = 0;
+    }
+
+    if (at_applied) {
+        work = fme_xml_expand_remaining_includes(c, work, &work_len);
+        *c = saved;
+    } else {
+        if (file) fx->call(FNV_XML_INCLUDES, 1, &file);
+        *c = saved;
+        /* refresh from file after includes */
+        uint32_t len2 = file ? rds32(file) : 0, text2 = file ? rds32(file + 4) : 0;
+        if (len2 && text2) {
+            char *w2 = malloc((size_t)len2 + 1);
+            if (w2) { memcpy(w2, gp(text2), len2); w2[len2] = 0; free(work); work = w2; work_len = len2; }
+        }
+    }
+
     int n = 0;
     for (int i = 0; i < nprefabs; i++) {
         if (strcasecmp(prefabs[i].menu, menu)) continue;
         // Skip built-in MCM/MCM.xml if the menu already defines <_MCM> (e.g. MCM's own start_menu.xml).
-        if (!strcasecmp(prefabs[i].prefab, "MCM/MCM.xml") && memmem(t, len, "<_MCM>", 6)) continue;
-        char p[1700];
-        snprintf(p, sizeof p, "%s/Data/menus/prefabs/%s", rt_game_dir, prefabs[i].prefab);
-        FILE *f = fopen(p, "rb");
-        if (!f) {
+        if (!strcasecmp(prefabs[i].prefab, "MCM/MCM.xml") && memmem(work, work_len, "<_MCM>", 6)) continue;
+        size_t got = 0;
+        char *raw = fme_read_prefab_loose(prefabs[i].prefab, &got);
+        if (!raw) {
             fx->log("menu extension %s for %s: file not found", prefabs[i].prefab, menu);
             continue;
         }
-        fseek(f, 0, SEEK_END);
-        long fl = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (fl < 0 || (uint64_t)len + al + (uint64_t)fl + 17 > UINT32_MAX) {
-            fclose(f);
-            continue;
-        }
-        char *raw = malloc((size_t)fl + 1);
-        if (!raw) {
-            fclose(f);
-            free(add);
-            return;
-        }
-        size_t got = fread(raw, 1, (size_t)fl, f);
-        raw[got] = 0;
-        fclose(f);
-        // If the prefab itself uses <include .../> (e.g. MCM/MCM.xml), resolve it through the game's XML loader
-        // so nested includes (loose or in BSAs) are expanded before Tile::ParseFile parses the combined buffer.
-        const char *src_buf = raw;
-        size_t src_len = got;
-        if (strcasestr(raw, "<include")) {
-            char rel[256];
-            snprintf(rel, sizeof rel, "Data\\Menus\\Prefabs\\%s", prefabs[i].prefab);
-            for (char *s = rel; *s; s++)
-                if (*s == '/') *s = '\\';
-            uint32_t gname = gstrdup(rel);
-            if (gname) {
-                CPU saved2 = *c;
-                uint32_t pga[2] = {gname, 0}, pfile = fx->call(FNV_MENU_GETXML, 2, pga);
-                if (pfile) fx->call(FNV_XML_INCLUDES, 1, &pfile);
-                *c = saved2;
-                gfree(gname);
-                uint32_t plen = pfile ? rds32(pfile) : 0, ptext = pfile ? rds32(pfile + 4) : 0;
-                if (plen && ptext) {
-                    src_buf = gp(ptext);
-                    src_len = plen;
-                }
-            }
-        }
-        if ((uint64_t)len + al + (uint64_t)src_len + 17 > UINT32_MAX) {
+        if ((uint64_t)work_len + (uint64_t)got + 17 > UINT32_MAX) {
             free(raw);
             continue;
         }
-        char *more = realloc(add, al + src_len + 2);
-        if (!more) {
-            free(raw);
-            free(add);
-            return;
+
+        char *expanded_prefab = NULL;
+        size_t exp_len = 0;
+        int sub_applied = 0;
+        if (has_at) {
+            char selfbuf[320];
+            snprintf(selfbuf, sizeof selfbuf, "@Prefabs/%s", prefabs[i].prefab);
+            expanded_prefab = fme_xml_expand_at(c, raw, got, selfbuf, 0, &exp_len, &sub_applied);
         }
-        add = more;
-        memcpy(add + al, src_buf, src_len);
-        al += src_len;
-        add[al++] = '\n';
+        const char *src_buf = expanded_prefab ? expanded_prefab : raw;
+        size_t src_len = expanded_prefab ? exp_len : got;
+        char *expanded2 = NULL;
+        if (!sub_applied && strcasestr(src_buf, "<include")) {
+            size_t got2 = 0;
+            expanded2 = fme_read_prefab_via_game(c, prefabs[i].prefab, &got2);
+            if (expanded2) { src_buf = expanded2; src_len = got2; }
+        }
+        size_t new_len = 0;
+        char *next = fme_xml_inject_into(work, work_len, prefabs[i].elem, src_buf, src_len, &new_len);
+        if (next) {
+            free(work);
+            work = next;
+            work_len = new_len;
+            n++;
+        }
+        free(expanded2);
+        free(expanded_prefab);
         free(raw);
-        n++;
     }
-    if (!n) return;
-    held = gcalloc(1, len + (uint32_t)al + 16);
-    if (!held) {
-        free(add);
-        return;
+
+    if (at_applied || n > 0) {
+        if (work_len > UINT32_MAX - 16) { free(work); return; }
+        held = gcalloc(1, (uint32_t)work_len + 16);
+        if (!held) { free(work); return; }
+        char *o = gp(held);
+        memcpy(o, work, work_len);
+        wrs32(c->esp + 8, held);
+        wrs32(c->esp + 0xc, (uint32_t)work_len);
+        fx->log("menu extensions: %d prefabs added to %s (%s)", n, menu, (const char *)gp(name));
     }
-    char *o = gp(held);
-    memcpy(o, t, (size_t)close);
-    memcpy(o + close, add, al);
-    memcpy(o + close + al, t + close, len - (size_t)close);
-    free(add);
-    wrs32(c->esp + 8, held);
-    wrs32(c->esp + 0xc, len + (uint32_t)al);
-    fx->log("menu extensions: %d prefabs added to %s (%s)", n, menu, (const char *)gp(name));
+    free(work);
 }
 
 // ---- the menu cursor over the HUD ----
@@ -4761,6 +5307,7 @@ int fme_topic_lookup(uint32_t info, uint32_t *out) {
 // All pointers below are guest virtual addresses. Never hold a guest object across frames.
 extern int fme_showoff_read(const FMECall *, double *);
 extern int fme_showoff_clear(const FMECall *, double *);
+extern int fme_showoff_save(const FMECall *, double *);
 static IniVal *cached_setting(const FMECall *c, const char *key, const char *file) {
     if (strstr(file, "..") || *file == '/' || *file == '\\')
         return NULL;
@@ -4788,12 +5335,19 @@ double fme_cached_ini(const FMECall *c, const char *key, const char *file, doubl
     double d = strtod(v->val, &end);
     return end == v->val ? fallback : d;
 }
+static void ini_normalize_name(const char *file, char *name, size_t n) {
+    snprintf(name, n, "%s", file);
+    for (char *p = name; *p; p++)
+        if (*p == '\\') *p = '/';
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    if (!strchr(base, '.')) strncat(name, ".ini", n - strlen(name) - 1);
+}
 int fme_clear_ini(const char *file) {
     char name[128];
-    snprintf(name, sizeof name, "%s%s", file, strrchr(file, '.') ? "" : ".ini");
-    for (char *p = name; *p; p++)
-        if (*p == '\\')
-            *p = '/';
+    ini_normalize_name(file, name, sizeof name);
+    if (!strcasecmp(name, "../NVSE/Plugins/nvse_stewie_tweaks.ini"))
+        stewie_overrides_loaded = 0;
     int cleared = 0;
     for (int i = nloaded - 1; i >= 0; i--)
         if (!strcasecmp(name, ini_loaded[i])) {
@@ -4810,6 +5364,11 @@ int fme_clear_ini(const char *file) {
     cleared |= keep != nini;
     nini = keep;
     return cleared;
+}
+int fme_save_ini(const char *file) {
+    char name[128];
+    ini_normalize_name(file, name, sizeof name);
+    return ini_save(name);
 }
 
 // The itr-nvse script runner registers an MCMExtUpdate callback that
@@ -6518,6 +7077,59 @@ int fme_read_json(const FMECall *, double *);
 // Read the winning profile INIs once, after the game has loaded the plugin list.
 // Hot hooks use the snapshot, never the filesystem or the script INI cache.
 static const char *const stewie_path = "../NVSE/Plugins/nvse_stewie_tweaks.ini";
+static int path_join_ci(char *out, size_t n, const char *base, const char *want) {
+    DIR *d = opendir(base);
+    if (!d) return 0;
+    struct dirent *e;
+    int ok = 0;
+    while ((e = readdir(d))) {
+        if (!strcasecmp(e->d_name, want)) {
+            snprintf(out, n, "%s/%s", base, e->d_name);
+            ok = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return ok;
+}
+static void ini_load_stewie(void) {
+    ini_load(stewie_path);
+    if (stewie_overrides_loaded) return;
+    stewie_overrides_loaded = 1;
+    char dir[1500];
+    snprintf(dir, sizeof dir, "%s/Data/NVSE/Plugins/Tweaks/INIs", rt_game_dir);
+    DIR *d = opendir(dir);
+    if (!d) {
+        char p1[1500], p2[1500], p3[1500], p4[1500];
+        if (!path_join_ci(p1, sizeof p1, rt_game_dir, "Data")) return;
+        if (!path_join_ci(p2, sizeof p2, p1, "NVSE")) return;
+        if (!path_join_ci(p3, sizeof p3, p2, "Plugins")) return;
+        if (!path_join_ci(p4, sizeof p4, p3, "Tweaks")) return;
+        if (!path_join_ci(dir, sizeof dir, p4, "INIs")) return;
+        d = opendir(dir);
+        if (!d) return;
+    }
+    char *names[256];
+    int nn = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && nn < 256) {
+        size_t l = strlen(e->d_name);
+        if (l > 4 && !strcasecmp(e->d_name + l - 4, ".ini")) names[nn++] = strdup(e->d_name);
+    }
+    closedir(d);
+    for (int i = 1; i < nn; i++) {
+        char *k = names[i];
+        int j = i - 1;
+        while (j >= 0 && strcasecmp(names[j], k) > 0) { names[j + 1] = names[j]; j--; }
+        names[j + 1] = k;
+    }
+    for (int i = 0; i < nn; i++) {
+        char full[1700];
+        snprintf(full, sizeof full, "%s/%s", dir, names[i]);
+        ini_load_file_into(stewie_path, full);
+        free(names[i]);
+    }
+}
 static double tweak_number(const char *file, const char *section, const char *key, double fallback) {
     IniVal *v = ini_find(file, section, key, 0);
     if (!v) return fallback;
@@ -6534,7 +7146,7 @@ _Atomic int fme_zlib_update;
 int fme_alpha_blend, fme_tex_effect, fme_patch_particles;
 
 void fme_load_native_fixes(void) {
-    ini_load(stewie_path);
+    ini_load_stewie();
 #define OPTION(key) (tweak_number(stewie_path, "Tweaks", key, 0) != 0)
     fme_vats_cancel = OPTION("bLessRestrictiveVATSMenu");
     fme_fast_hacking = OPTION("bFasterHackingTransition");
@@ -6753,7 +7365,7 @@ double fme_tweak_value(char *key) {
     if (!section) return 0;
     *section++ = 0;
     const char *file = stewie_path;
-    ini_load(file);
+    ini_load_stewie();
     IniVal *v = ini_find(file, section, key, 0);
     return v ? strtod(v->val, NULL) : 0;
 }
@@ -7868,6 +8480,7 @@ static const struct {
     {"SetDelayElapsed", 0, "3d02", c_delay_elapsed},
     {"GetINIFloatOrDefault_Cached", 0, "008082", fme_showoff_read},
     {"ClearFileCacheShowOff", 0, "0001", fme_showoff_clear},
+    {"SaveCachedIniFile", 0, "00", fme_showoff_save},
     {"RewardXPExact", 0, "01", c_exact_xp},
     {"SetJohnnyOnCompleteQuestEventHandler", 0, "013d81bd", c_complete},
     {"GetReferenceFlag", 0, "01", c_ref_flag},
@@ -8228,6 +8841,7 @@ static const struct { const char *name, *alias; } plugin_aliases[] = {
     {"AuxiliaryVariableSetFloat", "AuxVarSetFlt"},
     {"GetINIFloatOrDefault_Cached", "GetINIFloat_Cached"},
     {"ClearFileCacheShowOff", "CloseFileSO"},
+    {"SaveCachedIniFile", "SaveCachedIni"},
     {"GetReferenceFlag", "GetRefFlag"},
     {"SetReferenceFlag", "SetRefFlag"},
     {"GetDefaultMessageTime", "GetDMT"},
@@ -8265,7 +8879,7 @@ int fme_plugin_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p)
             for (size_t j = 0; j < sizeof plugin_aliases / sizeof plugin_aliases[0]; ++j)
                 if (!strcasecmp(name, plugin_aliases[j].name)) cmd->short_name = plugin_aliases[j].alias;
             if (op < 0x8000) ret_of[op] = (uint8_t)impl[i].ret;
-            return cmd->execute == fme_showoff_read || cmd->execute == fme_showoff_clear ||
+            return cmd->execute == fme_showoff_read || cmd->execute == fme_showoff_clear || cmd->execute == fme_showoff_save ||
                    cmd->execute == fme_stew_val || cmd->execute == fme_read_json || cmd->execute == fme_showoff_string ? 2 : 1;
         }
     int fme_knvse_impl(const char *, uint16_t, FMECommand *, FMEParam *);   // kNVSE's (fme_knvse.c)

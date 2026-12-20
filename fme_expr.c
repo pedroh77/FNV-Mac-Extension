@@ -1532,6 +1532,7 @@ int fme_c_goto(const FMECall *c, double *r) {
 // ShowOff compiles these parameters with the NVSE expression evaluator (one-byte count).
 double fme_cached_ini(const FMECall *, const char *, const char *, double);
 int fme_clear_ini(const char *);
+int fme_save_ini(const char *);
 int fme_showoff_read(const FMECall *c, double *r) {
     ARGS(3, 0);
     if (na && a[0].t == T_STR)
@@ -1550,6 +1551,11 @@ int fme_showoff_string(const FMECall *c, double *r) {
 int fme_showoff_clear(const FMECall *c, double *r) {
     ARGS(2, 0);
     if (na == 2 && a[0].t == T_STR && to_num(&a[1]) == 0) *r = fme_clear_ini(a[0].s);
+    DONE;
+}
+int fme_showoff_save(const FMECall *c, double *r) {
+    ARGS(1, 0);
+    if (na == 1 && a[0].t == T_STR) *r = fme_save_ini(a[0].s);
     DONE;
 }
 
@@ -4817,7 +4823,7 @@ void fme_script_runner_init(void) {
     char dir[1200];
     DIR *d = open_dir_ci("Data/nvse/plugins/scripts", dir, sizeof dir);
     if (!d) return;
-    static const char *const ons[] = {"gr", "gl", "ng", "ln", "sg", "xm", "xg"};
+    static const char *const ons[] = {"gr", "gl", "ng", "ln", "sg", "xm", "xg", "gx"};
     struct dirent *e;
     char *names[256];
     int nn = 0;
@@ -4890,7 +4896,7 @@ static void script_runner_event(const char *event) {
                     : !strcmp(event, "exitgame")       ? "xg"
                                                        : NULL;
     if (!a || !nrunner_scripts) return;
-    const char *b = !strcmp(a, "gl") || !strcmp(a, "ng") ? "ln" : "";
+    const char *b = !strcmp(a, "gl") || !strcmp(a, "ng") ? "ln" : !strcmp(a, "xg") ? "gx" : "";
     for (int i = 0; i < nrunner_scripts; i++)
         if (!strcmp(runner_scripts[i].on, a) || !strcmp(runner_scripts[i].on, b)) {
             if (getenv("FME_EVENT_TRACE")) fx->log("script runner: %s (%s)", runner_scripts[i].name, event);
