@@ -4115,9 +4115,10 @@ typedef struct {
     float calc, smooth, offset;   // computed and blended weights last time (calc < 0: not blended), offset absorbing jumps
     float w, spin;                // the item's own weight and ease spinner last time (w < 0: none)
     float since;                  // fading since this time (< 0: not fading)
+    float faded;                  // elapsed fading time (also advances when a menu passes a constant time)
 } BItem;
 typedef struct {
-    uint32_t blend, sig, frame;
+    uint32_t blend, sig, frame, smooth_frame;
     float time;
     int n;
     BItem it[MAX_BITEMS];
@@ -4250,6 +4251,21 @@ void fme_knvse_seq_destroy(uint32_t seq) {
         }
     }
     pthread_mutex_unlock(&seq_map_lock);
+}
+static int seq_is_blend_actor(uint32_t seq) {
+    if (!seq || seq < 0x10000) return 0;
+    if (rds32(seq) == BS_ANIM_GROUP_SEQ_VTBL) return 1;
+    const char *name = SEQ_NAME(seq);
+    return name && strcmp(name, "__TempBlendSequence__") == 0;
+}
+static int blend_is_actor(uint32_t b) {
+    for (unsigned i = 0; i < BL_SIZE(b); i++) {
+        uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+        if (!interp || item_fading(it)) continue;
+        uint32_t seq = seq_map_get(interp);
+        if (seq && seq_is_blend_actor(seq)) return 1;
+    }
+    return 0;
 }
 // bFixOverlappingBlends (with blend smoothing): Gamebryo blends only a bone's two highest priorities, so when two
 // switches between animations overlap on a bone (the weapon section cross-fading while the body's does), the weights
@@ -4385,6 +4401,9 @@ int fme_knvse_blend_detach(uint32_t b, uint32_t idx) {
     if (!is_xform_blend(b) || idx >= BL_SIZE(b) || !blend_on()) return 0;
     uint32_t it = BL_ITEM(b, idx), interp = rds32(it);
     if (!interp || item_fading(it)) return 0;
+    if (interp_noblend(interp)) return 0;
+    uint32_t seq = seq_map_get(interp);
+    if (!seq || !seq_is_blend_actor(seq)) return 0;
     pthread_mutex_t *lk;
     BRec *r = brec_get(b, 0, &lk);
     if (!r) return 0;
@@ -4393,6 +4412,10 @@ int fme_knvse_blend_detach(uint32_t b, uint32_t idx) {
         if (r->it[i].interp == interp) keep = r->it[i].smooth > 0.001f;
     pthread_mutex_unlock(lk);
     if (!keep) return 0;
+    if (BL_COUNT(b) == 1 && idx == rds8(b + 0xf)) {
+        uint32_t stime = rds32(b + 0x20);
+        if (stime != NEG_FLT_MAX_BITS) wrs32(it + 0x14, stime);
+    }
     __atomic_add_fetch(&blend_stats[0], 1, __ATOMIC_RELAXED);
     wrsf(it + 4, 0);
     wrs8(it + 0xc, PRIO_NONE);
@@ -4434,8 +4457,10 @@ void fme_knvse_blend_update(uint32_t b) {
         if (item_fading(it)) fading++;
         else live++;
     }
+    int actor = blend_is_actor(b);
+    if (!fading && !actor) return;
     pthread_mutex_t *lk;
-    BRec *r = brec_get(b, BL_COUNT(b) == 1 && blend_on(), &lk);
+    BRec *r = brec_get(b, BL_COUNT(b) == 1 && blend_on() && actor, &lk);
     if (fading) {
         int on = blend_on();
         for (unsigned i = 0; i < size; i++) {
@@ -4444,7 +4469,8 @@ void fme_knvse_blend_update(uint32_t b) {
             float sm = 0;
             int late = 0;
             for (int k = 0; r && k < r->n; k++)
-                if (r->it[k].interp == interp) sm = r->it[k].smooth, late = r->it[k].since >= 0 && r->time - r->it[k].since > 1;
+                if (r->it[k].interp == interp)
+                    sm = r->it[k].smooth, late = r->it[k].since >= 0 && (r->time - r->it[k].since > 1 || r->it[k].faded > 1);
             if (BL_COUNT(b) > MAX_BITEMS) sm = 0;   // not smoothed: nothing fades
             if (late) __atomic_add_fetch(&blend_stats[3], 1, __ATOMIC_RELAXED);
             if (!live || !on || sm <= 0 || late) blend_remove(b, i), __atomic_add_fetch(&blend_stats[1], 1, __ATOMIC_RELAXED);
@@ -4453,7 +4479,7 @@ void fme_knvse_blend_update(uint32_t b) {
     if (!r) return;
     if (BL_COUNT(b) == 1) {
         uint32_t it = BL_ITEM(b, rds8(b + 0xf)), interp = rds32(it);
-        BItem one = {interp, 1, 1, 0, rdsf(it + 4), rdsf(it + 0x10), -1};
+        BItem one = {interp, 1, 1, 0, rdsf(it + 4), rdsf(it + 0x10), -1, 0};
         r->n = 1, r->it[0] = one;
         r->sig = interp * 0x9e3779b1u + rds8(it + 0xc);
     } else
@@ -4467,14 +4493,17 @@ void fme_knvse_blend_update(uint32_t b) {
 }
 // after ComputeNormalizedWeights (0xa4114c): the smoothing itself
 void fme_knvse_blend_smooth(uint32_t b, float time) {
-    if (!is_xform_blend(b) || !blend_on()) return;
+    if (!is_xform_blend(b) || !blend_on() || !blend_is_actor(b)) return;
     unsigned size = BL_SIZE(b);
     if (BL_COUNT(b) < 2 || BL_COUNT(b) > MAX_BITEMS) return;
     pthread_mutex_t *lk;
     BRec *r = brec_get(b, 1, &lk);
     if (!r) return;
-    float dt = r->time >= 0 && time >= r->time ? time - r->time : 1.0f / 60;
+    float dt = r->time >= 0 && time > r->time ? time - r->time
+             : (r->time >= 0 && time == r->time && blend_frame && r->smooth_frame == blend_frame) ? 0
+             : 1.0f / 60;
     r->time = time;
+    r->smooth_frame = blend_frame;
     BItem now[MAX_BITEMS];
     uint32_t at[MAX_BITEMS];
     int n = 0, off = 0;
@@ -4483,13 +4512,14 @@ void fme_knvse_blend_smooth(uint32_t b, float time) {
     for (unsigned i = 0; i < size && n < MAX_BITEMS; i++) {
         uint32_t it = BL_ITEM(b, i), interp = rds32(it);
         if (!interp) continue;
-        BItem x = {interp, -1, 0, 0, -1, 0, -1};
+        BItem x = {interp, -1, 0, 0, -1, 0, -1, 0};
         for (int k = 0; k < r->n; k++)
             if (r->it[k].interp == interp) x = r->it[k];
         if (item_fading(it)) {
-            if (x.since < 0) x.since = time;
+            if (x.since < 0) x.since = time, x.faded = 0;
+            else x.faded += dt;
         } else {
-            x.since = -1;
+            x.since = -1, x.faded = 0;
             float w = rdsf(it + 4), s = rdsf(it + 0x10);
             if (x.w >= 0) input = fmaxf(input, fabsf(w - x.w) + fabsf(s - x.spin));
             x.w = w, x.spin = s;
