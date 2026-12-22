@@ -997,11 +997,19 @@ static void gl_insert(uint32_t node, uint32_t item) {   // before the node's own
     wrs32(node, item);
     wrs32(node + 4, nn);
 }
+static void gl_free(uint32_t addr) {
+    if (!addr) return;
+    if (addr < 0x40000000u && fx && fx->call) {
+        fx->call(0x00401030u, 1, &addr);
+        return;
+    }
+    fx->free(addr);
+}
 static void gl_remove_next(uint32_t node) {
     uint32_t nx = rds32(node + 4);
     if (!nx) return;
     wrs32(node + 4, rds32(nx + 4));
-    fx->free(nx);
+    gl_free(nx);
 }
 static int generic_form(const FMECall *c, double *r, int action) {   // 0 add, 1 replace, 2 delete, 3 get, 4 check
     *r = -1;
@@ -1060,7 +1068,7 @@ static int generic_form(const FMECall *c, double *r, int action) {   // 0 add, 1
             if (nx) {
                 wrs32(head, rds32(nx));
                 wrs32(head + 4, rds32(nx + 4));
-                fx->free(nx);
+                gl_free(nx);
             } else
                 wrs32(head, 0);
         } else {

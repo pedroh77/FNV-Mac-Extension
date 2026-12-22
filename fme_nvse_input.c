@@ -93,6 +93,14 @@ static int ladd(uint32_t l, uint32_t form, int at) {   // at < 0 or past the end
     lsync(l);
     return at;
 }
+static void lfree_node(uint32_t addr) {
+    if (!addr) return;
+    if (addr < 0x40000000u && fx && fx->call) {
+        fx->call(0x00401030u, 1, &addr);
+        return;
+    }
+    gfree(addr);
+}
 static uint32_t lremove_at(uint32_t l, int i) {
     uint32_t m = lnode(l, i);
     if (!m) return 0;
@@ -101,7 +109,7 @@ static uint32_t lremove_at(uint32_t l, int i) {
         if (next) {
             wrs32(m, rds32(next));
             wrs32(m + 4, rds32(next + 4));
-            gfree(next);
+            lfree_node(next);
         } else
             wrs32(m, 0);
     } else {
@@ -109,7 +117,7 @@ static uint32_t lremove_at(uint32_t l, int i) {
         while (rds32(p + 4) != m)
             p = rds32(p + 4);
         wrs32(p + 4, next);
-        gfree(m);
+        lfree_node(m);
     }
     lsync(l);
     return item;

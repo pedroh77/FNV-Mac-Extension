@@ -574,6 +574,9 @@ double fme_plugin_version(const char *name) {
         extern int fme_ui_prefabs_active(void);
         return fme_ui_prefabs_active() ? 230 : -1; // public/private prefab interface
     }
+    int fme_shader_loader_active(void), fme_local_map_size(void);
+    if (!strcasecmp(name, "Fallout Shader Loader")) return fme_shader_loader_active() ? 140 : -1;
+    if (!strcasecmp(name, "HighResLocalMaps")) return fme_local_map_size() ? 12 : -1;
 #endif
     return -1;
 }

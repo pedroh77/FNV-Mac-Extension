@@ -335,3 +335,14 @@ b6cbbd { extern int fme_dof_fix; if (fme_dof_fix) { wr32(R_eax, 0x71); goto L_b6
 # Alpha Fixes. Preserve the engine's own blend factors and state cache.
 be2034 { extern int fme_alpha_blend; int fme_blend_required(uint32_t,uint32_t); if (fme_alpha_blend) { if (fme_blend_required(R_ecx,R_esi)) goto L_be2061; goto L_be204e; } }
 b9956c { int fme_suppress_tmsaa(void); if (rd32(R_esp) && fme_suppress_tmsaa()) wr32(R_esp,0); }
+# Phase 3: Loose Shader Loader (ShaderPackage::GetShader, __thiscall ret 4)
+b7fac0 { uint32_t fme_shader_get(uint32_t); uint32_t s_ = fme_shader_get(rd32(R_esp + 4)); if (s_) { R_eax = s_; R_esp += 8; return; } }
+# Phase 3: HighResLocalMaps (local map render target width/height)
+b6cfeb { int fme_local_map_size(void); int r_ = fme_local_map_size(); if (r_) R_eax = (uint32_t)r_; }
+b6d01c { int fme_local_map_size(void); int r_ = fme_local_map_size(); if (r_) R_eax = (uint32_t)r_; }
+# Phase 3: Native LODFlickerFix Reverse-Z (gated by fme_lod_flicker_fix)
+e6b9b5 { int fme_lff_active(void); if (fme_lff_active()) ST(0) = 0.0; }
+b4f938 { int fme_lff_active(void); if (fme_lff_active()) ST(0) = -ST(0); }
+e88780 { int fme_lff_active(void); uint32_t fme_lff_zfunc(uint32_t); if (fme_lff_active() && rd32(R_esp + 4) == 0x17u) wr32(R_esp + 8, fme_lff_zfunc(rd32(R_esp + 8))); }
+e6cb0a { void fme_lff_proj_ortho(uint32_t, uint32_t); fme_lff_proj_ortho(R_esi, R_edi); }
+e6cbd0 { void fme_lff_proj_persp(uint32_t, uint32_t); fme_lff_proj_persp(R_esi, R_edi); }

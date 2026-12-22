@@ -979,7 +979,7 @@ static uint32_t token_add(uint32_t owner, uint32_t item, int count, float health
     uint32_t hf = fme_component(item, "TESHealthForm");
     if (!hf && health != -1.0f) return 0;
     uint32_t sf = fme_component(item, "TESScriptableForm"), script = sf ? rds32(sf + 4) : 0, list = 0;
-    if (health != 1.0f || own || rank || script) {
+    if ((health != 1.0f && health != -1.0f && hf) || own || rank || script) {
         list = fx->alloc(0x20);
         if (!list) return 0;
         memset(fx->g2h(list), 0, 0x20);

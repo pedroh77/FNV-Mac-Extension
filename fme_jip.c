@@ -334,6 +334,7 @@ static void ini_load_file_into(const char *key_file, const char *disk_path) {
     if (!f) return;
     while (getline(&line, &capacity, f) >= 0) {
         char *s = line;
+        if (!strncmp(s, "\xef\xbb\xbf", 3)) s += 3;
         while (*s == ' ' || *s == '\t')
             s++;
         s[strcspn(s, "\r\n")] = 0;
@@ -423,10 +424,18 @@ static int ini_save(const char *file) {
     fclose(f);
     return 1;
 }
+static void ini_normalize_name(const char *file, char *name, size_t n) {
+    snprintf(name, n, "%s", file);
+    for (char *p = name; *p; p++)
+        if (*p == '\\') *p = '/';
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    if (!strchr(base, '.')) strncat(name, ".ini", n - strlen(name) - 1);
+}
 // "Section:Key" and the file (default: the calling plugin's name with .ini)
 static IniVal *ini_arg(const FMECall *c, const char *path, const FMEArg *file, int make, char *fname, size_t fn) {
     if (file && file->type != FME_PARAM_ABSENT && file->s[0])
-        snprintf(fname, fn, "%s", file->s);
+        ini_normalize_name(file->s, fname, fn);
     else {
         uint32_t dh = rds32(0x011c3f2cu), m = mod_of(c), tf = dh && m < 255 ? rds32(dh + 0x21c + 4u * m) : 0;
         snprintf(fname, fn, "%s", tf ? (const char *)gp(tf + 0x20) : "fme");
@@ -1070,8 +1079,16 @@ static char *uio_trim(char *s) {
     *e = 0;
     return s;
 }
+static int uio_debug_mode;
 static void prefabs_read(void) {
     nprefabs = 0;
+    uio_debug_mode = 0;
+    if (rt_game_dir[0]) {
+        const char *file = "../uio/settings.ini";
+        ini_load(file);
+        IniVal *debug = ini_find(file, "General", "bDebugMode", 0);
+        uio_debug_mode = debug && atoi(debug->val) != 0;
+    }
     for (int pass = 0; pass < 2; pass++) {
         char dir[1300];
         snprintf(dir, sizeof dir, "%s/Data/uio/%s", rt_game_dir, pass ? "private" : "public");
@@ -1106,7 +1123,7 @@ static void prefabs_read(void) {
                 if (!uio_cond_eval(cond)) continue;
                 if (nprefabs == prefab_capacity) {
                     if (prefab_capacity >= 65536) {
-                        fx->log("menu extensions: too many prefab entries");
+                        if (fx && fx->log) fx->log("menu extensions: too many prefab entries");
                         fclose(f);
                         closedir(d);
                         return;
@@ -1114,7 +1131,7 @@ static void prefabs_read(void) {
                     int cap = prefab_capacity ? prefab_capacity * 2 : 128;
                     Prefab *more = realloc(prefabs, (size_t)cap * sizeof *prefabs);
                     if (!more) {
-                        fx->log("menu extensions: could not allocate another %d entries", cap);
+                        if (fx && fx->log) fx->log("menu extensions: could not allocate another %d entries", cap);
                         fclose(f);
                         closedir(d);
                         return;
@@ -1129,6 +1146,8 @@ static void prefabs_read(void) {
                 snprintf(pf->prefab, sizeof pf->prefab, "%s", pref);
                 snprintf(pf->menu, sizeof pf->menu, "%s", target);
                 snprintf(pf->elem, sizeof pf->elem, "%s", elem);
+                if (uio_debug_mode && fx && fx->log)
+                    fx->log("uio debug: %s -> %s::%s", pref, target, elem);
             }
             fclose(f);
         }
@@ -1161,7 +1180,7 @@ static void prefabs_read(void) {
             }
         }
     }
-    if (nprefabs) fx->log("menu extensions: %d prefabs listed in Data/uio", nprefabs);
+    if (nprefabs && fx && fx->log) fx->log("menu extensions: %d prefabs listed in Data/uio", nprefabs);
 }
 static const char *xml_skip_ws(const char *p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++; return p; }
 static const char *xml_skip_comment_or_pi(const char *p, const char *end) {
@@ -3908,6 +3927,245 @@ static int c_ysigettagtrait(const FMECall *c, double *r) {
 static int ptr_ok(uint32_t p) {
     return p > 0x10000 && p < 0xFF000000;
 }
+int fme_shader_loader, fme_lod_flicker_fix, fme_allow_unsafe_shaders;
+int fme_local_map_res;
+static _Atomic int early_render_loaded;
+static pthread_mutex_t render_config_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t shader_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void fme_early_render_config_init(void);
+int fme_third_person_aim_blend = -1;
+int fme_lod_use_specular, fme_hnvse_merge_regions, fme_moonlight_phase;
+
+typedef struct {
+    char name[0x100];
+    uint32_t guest_ptr;
+} LooseShaderEntry;
+static LooseShaderEntry *loose_shaders;
+static int n_loose_shaders, cap_loose_shaders, n_loose_loaded, n_loose_skipped;
+static LooseShaderEntry *shader_cache_find(const char *name) {
+    for (int i = 0; i < n_loose_shaders; i++)
+        if (!strcasecmp(loose_shaders[i].name, name)) return &loose_shaders[i];
+    return NULL;
+}
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static int shader_check_compat(const char *name, const uint8_t *buf, size_t len, const char **skip_reason) {
+    *skip_reason = NULL;
+    if (len < 8 || len > 262144 || (len & 3) != 0) {
+        *skip_reason = "invalid shader size";
+        return 0;
+    }
+    size_t nlen = strlen(name);
+    int is_vs = nlen >= 4 && !strcasecmp(name + nlen - 4, ".vso");
+    int is_ps = nlen >= 4 && !strcasecmp(name + nlen - 4, ".pso");
+    if (!is_vs && !is_ps) {
+        *skip_reason = "unsupported shader extension";
+        return 0;
+    }
+    uint32_t ver = rd_le32(buf);
+    uint16_t hi = (uint16_t)(ver >> 16);
+    uint16_t lo = (uint16_t)(ver & 0xffffu);
+    // Both shaderpackage019.sdp and LOD Flicker Fix contain ps_2_x (2.1).
+    if (is_vs) {
+        if (hi != 0xfffeu || (lo != 0x0101u && lo != 0x0200u && lo != 0x0300u)) {
+            *skip_reason = "invalid vertex shader header";
+            return 0;
+        }
+    } else if (hi != 0xffffu ||
+               !((lo >= 0x0101u && lo <= 0x0104u) || lo == 0x0200u || lo == 0x0201u || lo == 0x0300u)) {
+        *skip_reason = "invalid pixel shader header";
+        return 0;
+    }
+    if (rd_le32(buf + len - 4) != 0x0000ffffu) {
+        *skip_reason = "missing END token";
+        return 0;
+    }
+    const char *dep_reason = NULL;
+    if (!strcasecmp(name, "ISDOF.pso") || !strcasecmp(name, "ISDOF.vso"))
+        dep_reason = "DepthResolve (ISDOF)";
+    int has_ctab = 0;
+    size_t pos = 4;
+    while (pos + 4 <= len - 4) {
+        uint32_t tok = rd_le32(buf + pos);
+        if ((tok & 0xffffu) != 0xfffeu) break;
+        size_t cnt = (tok >> 16) & 0x7fffu;
+        if (cnt > (len - 4 - pos - 4) / 4) {
+            *skip_reason = "truncated comment record";
+            return 0;
+        }
+        size_t next = pos + 4 + cnt * 4;
+        if (cnt >= 1 && memcmp(buf + pos + 4, "CTAB", 4) == 0) {
+            has_ctab = 1;
+            size_t base = pos + 8;
+            if (next - base < 28 || rd_le32(buf + base) != 28) {
+                *skip_reason = "malformed CTAB header";
+                return 0;
+            }
+            uint32_t nconst = rd_le32(buf + base + 12);
+            uint32_t cinfo_off = rd_le32(buf + base + 16);
+            if ((nconst && cinfo_off < 28) || cinfo_off > next - base) {
+                *skip_reason = "malformed CTAB constant table";
+                return 0;
+            }
+            size_t cinfo = base + cinfo_off;
+            if ((size_t)nconst > (next - cinfo) / 20) {
+                *skip_reason = "malformed CTAB constant table";
+                return 0;
+            }
+            for (uint32_t i = 0; i < nconst; i++) {
+                size_t o = cinfo + (size_t)i * 20;
+                uint32_t name_off = rd_le32(buf + o);
+                uint16_t regidx = (uint16_t)(buf[o + 6] | ((uint16_t)buf[o + 7] << 8));
+                if (name_off < 28 || (size_t)name_off >= next - base) {
+                    *skip_reason = "malformed CTAB constant name";
+                    return 0;
+                }
+                size_t npos = base + name_off;
+                size_t maxn = next - npos;
+                const char *cn = (const char *)(buf + npos);
+                if (!*cn || !memchr(cn, 0, maxn)) {
+                    *skip_reason = "unterminated CTAB constant name";
+                    return 0;
+                }
+                if (!dep_reason) {
+                    if (!strcasecmp(cn, "DepthParams"))
+                        dep_reason = "DepthResolve (DepthParams)";
+                    else if (!strcasecmp(cn, "LandLODSpec"))
+                        dep_reason = "VanillaPlusTerrain (LandLODSpec)";
+                    else if (!strcasecmp(cn, "Size") && regidx == 41 && !strncasecmp(name, "NOLIGHT", 7))
+                        dep_reason = "VanillaPlusParticles (Size c41)";
+                    else if (!strcasecmp(cn, "LandSpec"))
+                        dep_reason = "VanillaPlusTerrain (LandSpec)";
+                    else if (!strcasecmp(cn, "EyePosition") && hi == 0xfffeu && !strncasecmp(name, "SLS2", 4))
+                        dep_reason = "VanillaPlusTerrain (SLS2 VS)";
+                    else if (!strcasecmp(cn, "DepthConstants") || !strcasecmp(cn, "SoftScaleAndScreenSize"))
+                        dep_reason = "VanillaPlusParticles (soft depth)";
+                    else if ((!strcasecmp(cn, "WorldViewProjMatrix") || !strcasecmp(cn, "Falloff")) &&
+                             hi == 0xfffeu && !strncasecmp(name, "NOLIGHT", 7))
+                        dep_reason = "VanillaPlusParticles (NOLIGHT VS)";
+                }
+            }
+        }
+        pos = next;
+    }
+    if (!dep_reason && hi == 0xffffu && lo >= 0x0300u && !strncasecmp(name, "NOLIGHT", 7))
+        dep_reason = "VanillaPlusParticles (NOLIGHT ps_3_0)";
+    if (fme_allow_unsafe_shaders) return 1;
+    if (dep_reason) {
+        *skip_reason = dep_reason;
+        return 0;
+    }
+    if (!has_ctab && !fme_lod_flicker_fix) {
+        *skip_reason = "LODFlickerFix Reverse-Z disabled";
+        return 0;
+    }
+    return 1;
+}
+static uint32_t shader_load(const char *name);
+uint32_t fme_shader_get(uint32_t name_va) {
+    fme_early_render_config_init();
+    if (!fme_shader_loader || !ptr_ok(name_va) || !rt_game_dir[0]) return 0;
+    const char *name = (const char *)gp(name_va);
+    if (!name) return 0;
+    size_t name_len = 0;
+    while (name_len < 0x100u && name[name_len]) name_len++;
+    if (name_len == 0 || name_len >= 0x100u || strchr(name, '/') || strchr(name, '\\') ||
+        strchr(name, ':') || strstr(name, ".."))
+        return 0;
+    if (name_len <= 4 || (strcasecmp(name + name_len - 4, ".pso") &&
+                          strcasecmp(name + name_len - 4, ".vso"))) return 0;
+    // Shader lookups also run on loading threads. Publish only complete guest objects.
+    pthread_mutex_lock(&shader_mutex);
+    LooseShaderEntry *entry = shader_cache_find(name);
+    if (!entry && n_loose_shaders == cap_loose_shaders) {
+        int cap = cap_loose_shaders ? cap_loose_shaders * 2 : 32;
+        LooseShaderEntry *more = realloc(loose_shaders, (size_t)cap * sizeof *loose_shaders);
+        if (more) {
+            loose_shaders = more;
+            cap_loose_shaders = cap;
+        }
+    }
+    if (!entry && n_loose_shaders < cap_loose_shaders) {
+        entry = &loose_shaders[n_loose_shaders++];
+        memcpy(entry->name, name, name_len + 1);
+        entry->guest_ptr = shader_load(name); // Cache misses as well as overrides.
+    }
+    uint32_t shader = entry ? entry->guest_ptr : 0;
+    pthread_mutex_unlock(&shader_mutex);
+    return shader;
+}
+static uint32_t shader_load(const char *name) {
+    char path[1700];
+    snprintf(path, sizeof path, "%s/Data/Shaders/Loose/%s", rt_game_dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    long fl = ftell(f);
+    if (fl < 0 || (unsigned long)fl > 262144) {
+        fclose(f);
+        n_loose_skipped++;
+        if (fx && fx->log) fx->log("shader loader: skipped %s (shader too large)", name);
+        return 0;
+    }
+    size_t len = (size_t)fl;
+    rewind(f);
+    uint8_t *buf = malloc(len ? len : 1);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
+    if (len && fread(buf, 1, len, f) != len) {
+        free(buf);
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    const char *reason = "invalid shader";
+    if (!shader_check_compat(name, buf, len, &reason)) {
+        free(buf);
+        n_loose_skipped++;
+        if (fx && fx->log && (n_loose_skipped <= 3 || getenv("FME_SHADER_TRACE")))
+            fx->log("shader loader: skipped %s (%s)", name, reason ? reason : "incompatible");
+        return 0;
+    }
+    uint32_t g = gcalloc(1, 0x104u + (uint32_t)len);
+    if (!g) {
+        free(buf);
+        return 0;
+    }
+    snprintf((char *)gp(g), 0x100, "%s", name);
+    wrs32(g + 0x100u, (uint32_t)len);
+    memcpy(gp(g + 0x104u), buf, len);
+    free(buf);
+    n_loose_loaded++;
+    if (fx && fx->log && (n_loose_loaded <= 8 || getenv("FME_SHADER_TRACE")))
+        fx->log("shader loader: loaded Data/Shaders/Loose/%s (%u bytes)", name, (unsigned)len);
+    return g;
+}
+uint32_t fme_lff_zfunc(uint32_t val) {
+    static const uint32_t map[9] = {0, 1, 5, 3, 7, 2, 6, 4, 8};
+    return (val >= 1 && val <= 8) ? map[val] : val;
+}
+void fme_lff_proj_ortho(uint32_t renderer, uint32_t frustum) {
+    fme_early_render_config_init();
+    if (!fme_lod_flicker_fix || !ptr_ok(renderer) || !ptr_ok(frustum)) return;
+    float v = rdsf(renderer + 0x9e8u);
+    wrsf(renderer + 0x9e8u, -v);
+    wrsf(renderer + 0x9f8u, v * rdsf(frustum + 0x14u));
+}
+void fme_lff_proj_persp(uint32_t renderer, uint32_t frustum) {
+    fme_early_render_config_init();
+    if (!fme_lod_flicker_fix || !ptr_ok(renderer) || !ptr_ok(frustum)) return;
+    float far_p = rdsf(frustum + 0x14u);
+    if (far_p == 0.0f) return;
+    float zt = rdsf(renderer + 0x9f8u);
+    wrsf(renderer + 0x9e8u, zt / far_p);
+    wrsf(renderer + 0x9f8u, -zt);
+}
 // The mod's scripts (Project Nevada Core and Rebalance) use eight commands of the plugin it ships. Layouts are the
 // game's own: BGSProjectile 0x84 is its BGSExplosion (TESBoundObject 0x30 on; TESFullName 0x30, TESModel 0x3c,
 // BGSPreloadable 0x54, BGSDestructibleObjectForm 0x58, then flags 0x60). BGSExplosion 0x30 on: TESFullName 0x30,
@@ -4274,6 +4532,10 @@ static int c_isdllloaded(const FMECall *c, double *r) {
             *r = 1;
             break;
         }
+    if (!strcasecmp(stem, "fallout shader loader") || !strcasecmp(stem, "highreslocalmaps")) {
+        fme_early_render_config_init();
+        *r = !strcasecmp(stem, "highreslocalmaps") ? fme_local_map_res != 0 : fme_shader_loader;
+    }
     return 1;
 }
 // ArchiveManager::OpenArchive (0xaf4f82): JIP LN .override BSAs prepend to the head of the archive list.
@@ -5145,12 +5407,20 @@ static struct {
 } opt_patches[128];
 static int n_opt_patches, opt_patches_loaded;
 
+static const char *opt_patch_canon(const char *name) {
+    if (!name) return name;
+    if (!strcasecmp(name, "bEnableBigGunsSkill")) return "bEnableBigGuns";
+    if (!strcasecmp(name, "bQttSelectShortKeys")) return "bQttSelect";
+    return name;
+}
 static int opt_patch_find(const char *name) {
+    name = opt_patch_canon(name);
     for (int i = 0; i < n_opt_patches; i++)
         if (!strcasecmp(opt_patches[i].name, name)) return i;
     return -1;
 }
 static void opt_patch_set_raw(const char *name, int val) {
+    name = opt_patch_canon(name);
     if (!name || !name[0]) return;
     int i = opt_patch_find(name);
     if (i < 0) {
@@ -5160,47 +5430,72 @@ static void opt_patch_set_raw(const char *name, int val) {
     }
     opt_patches[i].val = val;
 }
+static void opt_patches_load_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    int in_patches = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *t = line;
+        if (!strncmp(t, "\xef\xbb\xbf", 3)) t += 3;
+        t += strspn(t, " \t");
+        if (!*t || *t == ';' || *t == '#') continue;
+        if (*t == '[') {
+            char *e = strchr(t, ']');
+            if (e) *e = 0;
+            char *sec = t + 1;
+            while (*sec == ' ' || *sec == '\t') sec++;
+            char *se = sec + strlen(sec);
+            while (se > sec && (se[-1] == ' ' || se[-1] == '\t')) *--se = 0;
+            in_patches = e && (!strcasecmp(sec, "GamePatches") || !strcasecmp(sec, "Patches"));
+            continue;
+        }
+        if (!in_patches) continue;
+        char *eq = strchr(t, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *ke = eq;
+        while (ke > t && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
+        char *v = eq + 1;
+        v += strspn(v, " \t");
+        char *cm = strpbrk(v, ";#");
+        if (cm) *cm = 0;
+        char *ve = v + strlen(v);
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) *--ve = 0;
+        char *end;
+        long value = strtol(v, &end, !strncasecmp(v, "0x", 2) ? 16 : 10);
+        if (*t && end != v && !*end && value >= INT32_MIN && value <= INT32_MAX)
+            opt_patch_set_raw(t, (int)value);
+    }
+    fclose(f);
+}
 static void opt_patches_init(void) {
     if (opt_patches_loaded) return;
     opt_patches_loaded = 1;
+    n_opt_patches = 0;
     static const char *const defaults[] = {
-        "bEnableFO3Repair",    "uNPCPerks",         "bIgnoreDTDRFix",    "bProjImpactDmgFix",
-        "bGameDaysPassedFix",  "bHardcoreNeedsFix", "bNoFailedScriptLocks", "bDoublePrecision",
-        "bVoiceModulationFix", "bCreatureSpreadFix", "bEnableBigGuns",   "bLocalizedDTDR",
-        "bQttSelect",          "bEnableMines",
+        "bEnableFO3Repair",    "uNPCPerks",          "bIgnoreDTDRFix",      "bProjImpactDmgFix",
+        "bGameDaysPassedFix",  "bHardcoreNeedsFix",  "bNoFailedScriptLocks", "bDoublePrecision",
+        "bVoiceModulationFix", "bCreatureSpreadFix", "bEnableBigGuns",      "bLocalizedDTDR",
+        "bQttSelect",          "bEnableMines",       "bSneakBoundingBoxFix", "bLoadScreenFix",
+        "bNPCWeaponMods",      "uWMChancePerLevel",  "uWMChanceMin",        "uWMChanceMax",
+        "bEnableNVACAlerts",
     };
     for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
         opt_patch_set_raw(defaults[i], 0);
     if (rt_game_dir[0]) {
         char p[1500];
         snprintf(p, sizeof p, "%s/Data/NVSE/Plugins/jip_ln_nvse.ini", rt_game_dir);
-        FILE *f = fopen(p, "r");
-        if (f) {
-            char line[512];
-            int in_patches = 0;
-            while (fgets(line, sizeof line, f)) {
-                line[strcspn(line, "\r\n")] = 0;
-                char *t = line + strspn(line, " \t");
-                if (!*t || *t == ';' || *t == '#') continue;
-                if (*t == '[') {
-                    char *e = strchr(t, ']');
-                    in_patches = e && (size_t)(e - t - 1) == 7 && !strncasecmp(t + 1, "Patches", 7);
-                    continue;
-                }
-                if (!in_patches) continue;
-                char *eq = strchr(t, '=');
-                if (!eq) continue;
-                *eq = 0;
-                char *ke = eq;
-                while (ke > t && (ke[-1] == ' ' || ke[-1] == '\t'))
-                    *--ke = 0;
-                char *v = eq + 1;
-                v += strspn(v, " \t");
-                if (*t && *v) opt_patch_set_raw(t, (int)strtol(v, NULL, 0));
-            }
-            fclose(f);
-        }
+        opt_patches_load_file(p);
+        snprintf(p, sizeof p, "%s/Data/NVSE/Plugins/jip_nvse.ini", rt_game_dir);
+        opt_patches_load_file(p);
     }
+}
+int fme_opt_patch(const char *name) {
+    opt_patches_init();
+    int i = opt_patch_find(name);
+    return i >= 0 ? opt_patches[i].val : 0;
 }
 static int c_getoptionalpatch(const FMECall *c, double *r) {
     ARGS(1);
@@ -5340,13 +5635,21 @@ extern int fme_showoff_read(const FMECall *, double *);
 extern int fme_showoff_clear(const FMECall *, double *);
 extern int fme_showoff_save(const FMECall *, double *);
 static IniVal *cached_setting(const FMECall *c, const char *key, const char *file) {
-    if (strstr(file, "..") || *file == '/' || *file == '\\')
-        return NULL;
+    if (*file == '/' || *file == '\\' || strchr(file, ':') || strlen(file) >= 124) return NULL;
     FMEArg f = {.type = FME_PARAM_STRING};
     snprintf(f.s, sizeof f.s, "%s", file);
     for (char *p = f.s; *p; p++)
         if (*p == '\\')
             *p = '/';
+    // ShowOff starts in Data/Config. A single parent is valid for native
+    // settings files immediately under Data/NVSE/Plugins, never arbitrary paths.
+    if (strstr(f.s, "..")) {
+        static const char prefix[] = "../NVSE/Plugins/";
+        if (strncasecmp(f.s, prefix, sizeof prefix - 1)) return NULL;
+        const char *leaf = f.s + sizeof prefix - 1;
+        const char *ext = strrchr(leaf, '.');
+        if (!*leaf || strchr(leaf, '/') || strstr(leaf, "..") || (ext && strcasecmp(ext, ".ini"))) return NULL;
+    }
     char name[128], trim[128];
     snprintf(trim, sizeof trim, "%s", key);
     size_t len = strlen(trim);
@@ -5365,14 +5668,6 @@ double fme_cached_ini(const FMECall *c, const char *key, const char *file, doubl
     char *end;
     double d = strtod(v->val, &end);
     return end == v->val ? fallback : d;
-}
-static void ini_normalize_name(const char *file, char *name, size_t n) {
-    snprintf(name, n, "%s", file);
-    for (char *p = name; *p; p++)
-        if (*p == '\\') *p = '/';
-    const char *base = strrchr(name, '/');
-    base = base ? base + 1 : name;
-    if (!strchr(base, '.')) strncat(name, ".ini", n - strlen(name) - 1);
 }
 int fme_clear_ini(const char *file) {
     char name[128];
@@ -5412,8 +5707,22 @@ int fme_reload_itr(void) {
     ini_load(file);
     IniVal *entry = ini_find(file, "Tweaks", "bMessageBoxQuickClose", 0);
     itr_quick_close = entry && atoi(entry->val) != 0;
-    if (getenv("FME_EVENT_TRACE") && entry) fx->log("itr: quick close = %d", itr_quick_close);
+    if (getenv("FME_EVENT_TRACE") && entry && fx && fx->log)
+        fx->log("itr: quick close = %d", itr_quick_close);
     return entry != NULL;
+}
+// MCM changes can reload itr during gameplay. Only the startup path may
+// clean the previous session's console log, never a log from this session.
+static void itr_startup(void) {
+    if (!rt_game_dir[0]) return;
+    fme_reload_itr();
+    IniVal *clean = ini_find("itr-nvse.ini", "Tweaks", "bConsoleLogCleaner", 0);
+    if (clean && !strcmp(clean->val, "1")) {
+        char path[1500];
+        snprintf(path, sizeof path, "%s/fnv_console.log", rt_game_dir);
+        struct stat st;
+        if (!lstat(path, &st) && S_ISREG(st.st_mode)) unlink(path);
+    }
 }
 // The list also has decoration tiles. Only the MM_Button children are choices.
 static uint32_t itr_only_button(uint32_t list) {
@@ -6373,17 +6682,28 @@ static int vlist_prepend(uint32_t head, uint32_t data) {
     wrs32(head, data);
     return 1;
 }
+static void vlist_free(uint32_t addr) {
+    if (!addr) return;
+    // Game-owned tList nodes/entries loaded from plugins live in FalloutNV's FormHeap (< 0x40000000).
+    // Release them through FormHeap_Free (0x00401030) when the guest runtime is active; use fx->free
+    // for gheap allocations (>= 0x40000000) and unit-test fixtures (where fx->call is NULL).
+    if (addr < 0x40000000u && fx && fx->call) {
+        fx->call(0x00401030u, 1, &addr);
+        return;
+    }
+    fx->free(addr);
+}
 static uint32_t vlist_erase(uint32_t prev, uint32_t node) {
     uint32_t next = rds32(node + 4);
-    fx->free(rds32(node));
+    vlist_free(rds32(node));
     if (prev) {
         wrs32(prev + 4, next);
-        fx->free(node);
+        vlist_free(node);
         return next;
     }
     wrs32(node, next ? rds32(next) : 0);
     wrs32(node + 4, next ? rds32(next + 4) : 0);
-    if (next) fx->free(next);
+    if (next) vlist_free(next);
     return next ? node : 0;
 }
 static int base_items(const FMECall *c, double *r, int change) {
@@ -7137,6 +7457,38 @@ static int path_join_ci(char *out, size_t n, const char *base, const char *want)
     closedir(d);
     return ok;
 }
+static int data_file_exists(const char *rel) {
+    char p[1700];
+    snprintf(p, sizeof p, "%s/Data/%s", rt_game_dir, rel);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+static int has_loose_shaders_dir(void) {
+    char dir[1600];
+    snprintf(dir, sizeof dir, "%s/Data/Shaders/Loose", rt_game_dir);
+    DIR *d = opendir(dir);
+    if (!d) {
+        char p1[1500], p2[1500], p3[1500];
+        if (!path_join_ci(p1, sizeof p1, rt_game_dir, "Data")) return 0;
+        if (!path_join_ci(p2, sizeof p2, p1, "Shaders")) return 0;
+        if (!path_join_ci(p3, sizeof p3, p2, "Loose")) return 0;
+        d = opendir(p3);
+        if (!d) return 0;
+    }
+    struct dirent *e;
+    int found = 0;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (l > 4 && (!strcasecmp(e->d_name + l - 4, ".pso") || !strcasecmp(e->d_name + l - 4, ".vso"))) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
 static void ini_load_stewie(void) {
     ini_load(stewie_path);
     if (stewie_overrides_loaded) return;
@@ -7189,9 +7541,67 @@ int fme_hide_harmless, fme_kill_source, fme_blast_direction, fme_real_hold;
 float fme_light_interval;
 _Atomic int fme_zlib_update;
 int fme_alpha_blend, fme_tex_effect, fme_patch_particles;
+static int jg_patches_loaded;
+static int jg_patch[9];
+static void jg_patches_init(void);
+
+static void fme_early_render_config_init(void) {
+    if (early_render_loaded || !rt_game_dir[0]) return;
+    pthread_mutex_lock(&render_config_mutex);
+    if (early_render_loaded) {
+        pthread_mutex_unlock(&render_config_mutex);
+        return;
+    }
+    if (!fx) fx = fme_api();
+    const char *file = "MacBethVNV.ini";
+    fme_clear_ini(file);
+    ini_load(file);
+    int has_hrlm = data_file_exists("NVSE/Plugins/HighResLocalMaps.ini");
+    int hrlm_default = 0;
+    if (has_hrlm) {
+        const char *hr = "../NVSE/Plugins/HighResLocalMaps.ini";
+        fme_clear_ini(hr);
+        ini_load(hr);
+        double sc = tweak_number(hr, "Main", "iResScale", 1);
+        hrlm_default = (sc == 0) ? 256 : (sc == 2) ? 1024 : 512;
+    }
+    double hrlm_ov = tweak_number(file, "Fixes", "HighResLocalMaps", -1);
+    if (hrlm_ov == 0) fme_local_map_res = 0;
+    else if (hrlm_ov == 256 || hrlm_ov == 512 || hrlm_ov == 1024) fme_local_map_res = (int)hrlm_ov;
+    else fme_local_map_res = hrlm_default;
+    int has_loose = has_loose_shaders_dir();
+    fme_shader_loader = tweak_number(file, "Fixes", "ShaderLoader", has_loose ? 1 : 0) != 0;
+    fme_lod_flicker_fix = fme_shader_loader && has_loose &&
+                          tweak_number(file, "Fixes", "LODFlickerFix", 0) != 0;
+    fme_allow_unsafe_shaders = tweak_number(file, "Fixes", "AllowUnsafeLooseShaders", 0) != 0;
+    early_render_loaded = 1;
+    pthread_mutex_unlock(&render_config_mutex);
+}
+int fme_shader_loader_active(void) {
+    fme_early_render_config_init();
+    return fme_shader_loader;
+}
+int fme_local_map_size(void) {
+    fme_early_render_config_init();
+    return fme_local_map_res;
+}
+// Metal also queries this on the presentation thread. Only the guest hooks
+// should initialize the VFS-backed configuration.
+int fme_render_depth_reversed(void) {
+    return early_render_loaded && fme_lod_flicker_fix;
+}
+int fme_lff_active(void) {
+    fme_early_render_config_init();
+    return fme_lod_flicker_fix;
+}
 
 void fme_load_native_fixes(void) {
+    itr_startup();
     ini_load_stewie();
+    opt_patches_loaded = 0;
+    opt_patches_init();
+    jg_patches_loaded = 0;
+    jg_patches_init();
 #define OPTION(key) (tweak_number(stewie_path, "Tweaks", key, 0) != 0)
     fme_vats_cancel = OPTION("bLessRestrictiveVATSMenu");
     fme_fast_hacking = OPTION("bFasterHackingTransition");
@@ -7220,19 +7630,82 @@ void fme_load_native_fixes(void) {
     fme_actor_cause = tweak_number(file, "Fixes", "ActorCauseSaveBloatFix", base) != 0;
     fme_viewmodel_shake = tweak_number(file, "Fixes", "ViewmodelShakeFix", base) != 0;
     fme_zlib_update = tweak_number(file, "Fixes", "zlibUpdate", base) != 0;
-    int alpha = tweak_number(file, "Fixes", "AlphaFixes", base) != 0;
+    int has_fart = data_file_exists("NVSE/Plugins/FART.ini");
+    int alpha = tweak_number(file, "Fixes", "AlphaFixes", (base || has_fart) ? 1 : 0) != 0;
     const char *fart = "../NVSE/Plugins/FART.ini";
     if (alpha) ini_load(fart);
     fme_alpha_blend = alpha && tweak_number(fart, "Main", "bAlphaBlendFix", 1) != 0;
     fme_tex_effect = alpha && tweak_number(fart, "Main", "bTexEffectFix", 1) != 0;
     fme_patch_particles = alpha && tweak_number(fart, "Main", "bForcePatchParticles", 1) != 0;
-    if (base || alpha || fme_zlib_update)
-        fx->log("native fixes: zlib %d, alpha blend %d, texture effects %d, particles %d",
-                (int)fme_zlib_update, fme_alpha_blend, fme_tex_effect, fme_patch_particles);
-    if (base || fme_weapon_timer || fme_vats_lag || fme_muzzle_light || fme_external_emittance || fme_dof_fix || fme_actor_cause || fme_viewmodel_shake)
-        fx->log("native fixes: weapon timer %d, VATS lag %d, muzzle light %d, NPC light %.3f s, real-time holds %d, VATS cancel %d, external emittance %d, DoF %d, ActorCause %d, viewmodel %d",
-                fme_weapon_timer, fme_vats_lag, fme_muzzle_light, fme_light_interval, fme_real_hold, fme_vats_cancel,
-                fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake);
+
+    // Keep the same render policy used to create the cached shaders before frame 300.
+    fme_early_render_config_init();
+
+    // Recovered native plugin configurations (only when their INI files are present).
+    const char *lodfix = "../NVSE/Plugins/LOD Fixes.ini";
+    if (data_file_exists("NVSE/Plugins/LOD Fixes.ini")) {
+        ini_load(lodfix);
+        fme_lod_use_specular = tweak_number(lodfix, "Main", "bUseSpecular", 0) != 0;
+    } else {
+        fme_lod_use_specular = 0;
+    }
+    if (data_file_exists("config/ThirdPersonAimFix.ini")) {
+        ini_load("ThirdPersonAimFix.ini");
+        double bl = tweak_number("ThirdPersonAimFix.ini", "Main", "iBlend", 100);
+        if (bl < 0) bl = 0;
+        if (bl > 100) bl = 100;
+        fme_third_person_aim_blend = (int)bl;
+    } else {
+        fme_third_person_aim_blend = -1;
+    }
+    const char *hnvse = "../NVSE/Plugins/hNVSE.ini";
+    if (data_file_exists("NVSE/Plugins/hNVSE.ini")) {
+        ini_load(hnvse);
+        fme_hnvse_merge_regions = tweak_number(hnvse, "Main", "bMergeRegionLists", 1) != 0;
+    } else {
+        fme_hnvse_merge_regions = 0;
+    }
+    const char *moonlight = "../NVSE/Plugins/MoonlightNVSE.ini";
+    if (data_file_exists("NVSE/Plugins/MoonlightNVSE.ini")) {
+        ini_load(moonlight);
+        fme_moonlight_phase = tweak_number(moonlight, "Main", "bMoonPhaseBrightness", 1) != 0;
+    } else {
+        fme_moonlight_phase = 0;
+    }
+    // Expose companion settings to GetINI* using the same paths as the scripts.
+    // These snapshots do not advertise DLLs or activate their unported features.
+    static const char *const companions[] = {
+        "../NVSE/Plugins/ShowOffNVSE.ini", "../NVSE/Plugins/CloudUpgrade.ini",
+        "../NVSE/Plugins/BetterCaravan.ini", "../NVSE/Plugins/DiaMoveNVSE.ini",
+        "../NVSE/Plugins/improved_console.ini", "../NVSE/Plugins/NVTF.ini",
+    };
+    for (size_t i = 0; i < sizeof companions / sizeof companions[0]; ++i)
+        if (data_file_exists(companions[i] + 3)) ini_load(companions[i]);
+
+    if (fx && fx->log) {
+        if (base || alpha || fme_zlib_update)
+            fx->log("native fixes: zlib %d, alpha blend %d, texture effects %d, particles %d",
+                    (int)fme_zlib_update, fme_alpha_blend, fme_tex_effect, fme_patch_particles);
+        if (base || fme_weapon_timer || fme_vats_lag || fme_muzzle_light || fme_external_emittance ||
+            fme_dof_fix || fme_actor_cause || fme_viewmodel_shake)
+            fx->log("native fixes: weapon timer %d, VATS lag %d, muzzle light %d, NPC light %.3f s, real-time holds %d, VATS cancel %d, external emittance %d, DoF %d, ActorCause %d, viewmodel %d",
+                    fme_weapon_timer, fme_vats_lag, fme_muzzle_light, fme_light_interval, fme_real_hold,
+                    fme_vats_cancel, fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake);
+        if (fme_shader_loader) {
+            pthread_mutex_lock(&shader_mutex);
+            int loaded = n_loose_loaded, skipped = n_loose_skipped;
+            pthread_mutex_unlock(&shader_mutex);
+            fx->log("shader loader: %d overrides, %d incompatible files at startup (FME_SHADER_TRACE=1 for details)",
+                    loaded, skipped);
+        }
+        if (fme_shader_loader || fme_lod_flicker_fix || fme_allow_unsafe_shaders || fme_local_map_res ||
+            fme_third_person_aim_blend >= 0 || fme_hnvse_merge_regions || fme_moonlight_phase ||
+            fme_lod_use_specular)
+            fx->log("native phase3: shader loader %d, LODFlickerFix %d, unsafe shaders %d, local map res %d, 3rd-person aim %d, LOD specular %d, hNVSE regions %d, moonlight phase %d",
+                    fme_shader_loader, fme_lod_flicker_fix, fme_allow_unsafe_shaders, fme_local_map_res,
+                    fme_third_person_aim_blend, fme_lod_use_specular, fme_hnvse_merge_regions,
+                    fme_moonlight_phase);
+    }
 }
 
 // NiAlphaProperty explicitly requests blending with bit 0. A mesh with
@@ -8407,9 +8880,28 @@ static int c_get_sleep_wait_menu_state(const FMECall *c, double *r) {
     *r = m ? (rds8(m + 0x45) ? 2 : 1) : 0;
     return 1;
 }
+static void jg_patches_init(void) {
+    if (jg_patches_loaded) return;
+    jg_patches_loaded = 1;
+    const char *jg = "../NVSE/Plugins/JohnnyGuitar.ini";
+    fme_clear_ini(jg);
+    // Preserve FME's original 1 and 8 for profiles without JohnnyGuitar.
+    // The VNV plugin defaults 3, 4 and 5 to true when a preset omits them.
+    memset(jg_patch, 0, sizeof jg_patch);
+    jg_patch[1] = jg_patch[8] = 1;
+    if (!data_file_exists("NVSE/Plugins/JohnnyGuitar.ini")) return;
+    ini_load(jg);
+    jg_patch[3] = tweak_number(jg, "MAIN", "bFixFleeing", 1) != 0;
+    jg_patch[4] = tweak_number(jg, "MAIN", "bFixItemStackCount", 1) != 0;
+    jg_patch[5] = tweak_number(jg, "MAIN", "bFixNPCShootingAngle", 1) != 0;
+    jg_patch[6] = tweak_number(jg, "MAIN", "bNoMuzzleFlashCooldown", 0) != 0;
+    jg_patch[7] = tweak_number(jg, "MAIN", "bReset3rdPersonCamera", 0) != 0;
+    jg_patch[8] = tweak_number(jg, "MAIN", "bJIPFixes", 1) != 0;
+}
 static int c_get_johnny_patch(const FMECall *c, double *r) {
     ARGS(1);
-    *r = a[0].u == 1 || a[0].u == 8;
+    jg_patches_init();
+    *r = (a[0].u >= 1 && a[0].u <= 8) ? jg_patch[a[0].u] : 0;
     return 1;
 }
 
