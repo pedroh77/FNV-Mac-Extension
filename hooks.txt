@@ -346,3 +346,51 @@ b4f938 { int fme_lff_active(void); if (fme_lff_active()) ST(0) = -ST(0); }
 e88780 { int fme_lff_active(void); uint32_t fme_lff_zfunc(uint32_t); if (fme_lff_active() && rd32(R_esp + 4) == 0x17u) wr32(R_esp + 8, fme_lff_zfunc(rd32(R_esp + 8))); }
 e6cb0a { void fme_lff_proj_ortho(uint32_t, uint32_t); fme_lff_proj_ortho(R_esi, R_edi); }
 e6cbd0 { void fme_lff_proj_persp(uint32_t, uint32_t); fme_lff_proj_persp(R_esi, R_edi); }
+# Phase 4: hNVSE bMergeRegionLists (ExtraDataList::Load XCLR, before ExtraDataList::SetRegionList)
+4151fd { void fme_hnvse_merge_xclr(uint32_t, uint32_t); fme_hnvse_merge_xclr(R_ecx, rd32(R_esp)); }
+# Phase 4: ThirdPersonAimFix iBlend (TESObjectWEAP::Fire, after 1st/3rd person yaw/pitch selection)
+5237f8 { void fme_third_person_aim_fix(uint32_t, uint32_t, uint32_t); fme_third_person_aim_fix(rd32(R_ebp + 8), R_ebp - 0x20, R_ebp - 0x60); }
+# Phase 4: JIP LN bIgnoreDTDRFix (ActorHitData::CalculateDamage DR and DT)
+9b5c2d { int fme_hit_ignores_dtdr(uint32_t); if (fme_hit_ignores_dtdr(rd32(R_ebp - 0x58))) wrf(R_ebp - 0x18, 0.0f); }
+9b60ca { int fme_hit_ignores_dtdr(uint32_t); if (fme_hit_ignores_dtdr(rd32(R_ebp - 0x58))) { wrf(R_ebp - 0x8, 0.0f); wrf(R_ebp - 0x14, 0.0f); wr8(R_ebp - 0x1d, 0); } }
+# Phase 4: JohnnyGuitar bNoMuzzleFlashCooldown (MuzzleFlash::Init)
+9bb225 { extern int fme_jg_no_muzzle_cooldown; if (fme_jg_no_muzzle_cooldown) ST(0) = 0.0; }
+# Phase 4: Stewie bWeightlessWornArmor / bWeightlessWornPowerArmor (GetInventoryWeight)
+4d0e8a { int fme_worn_armor_weightless(uint32_t); if (fme_worn_armor_weightless(rd32(R_ebp - 0x54))) wrf(R_ebp - 0x6c, 0.0f); }
+# Phase 4: Stewie bDifficultyDoesntAffectNPCToNPCDamage (Actor::AdjustDamageByDifficulty)
+8808c2 { int fme_skip_npc_difficulty(uint32_t, uint32_t); if (fme_skip_npc_difficulty(R_ecx, rd32(R_ebp + 0xc))) goto L_8808e5; }
+# Phase 4: Stewie bSkipIntroVideo (Main startup sIntroSequence)
+86b0ad { int fme_early_skip_intro(void); if (fme_early_skip_intro()) goto L_86b0d1; }
+# Phase 4: itr bKillActorXPFix (Cmd_KillActor_Execute)
+5be379 { int fme_itr_skip_kill_xp(uint32_t); if (fme_itr_skip_kill_xp(rd32(R_ebp - 0x10))) goto L_5be3fa; }
+# Phase 4: itr bGetLineOfSightCrashFix (Cmd_GetLineOfSight_Eval)
+59ca29 { int fme_itr_los_unsafe(uint32_t, uint32_t); if (fme_itr_los_unsafe(rd32(R_ebp - 0x18), rd32(R_ebp - 0x1c))) goto L_59ce53; }
+# Stewie: player scale after GetScale, before the melee and ranged damage multipliers.
+9b557a { int fme_ignore_player_damage_scale(uint32_t, int); if (fme_ignore_player_damage_scale(rd32(R_ebp + 0xc), 1)) ST(0) = 1.0; }
+9b56dd { int fme_ignore_player_damage_scale(uint32_t, int); if (fme_ignore_player_damage_scale(rd32(R_ebp + 0xc), 0)) ST(0) = 1.0; }
+# Crouch action switch indexes AnimAction + 1. Equip and unequip use the idle case.
+940e45 { extern int fme_crouch_equip; if (fme_crouch_equip && (R_ecx == 1 || R_ecx == 2)) R_edx = 0; }
+# VATS: camera query, burst ammo check (before dereferencing a possibly null entry), disarm.
+944606 { int fme_vats_target_dead(uint32_t, int); if (fme_vats_target_dead(R_eax, 1)) R_eax = 0; }
+949291 { extern int fme_vats_stop_burst; int fme_vats_target_dead(uint32_t, int); if (fme_vats_stop_burst && (!R_ecx || !rd32(R_ecx + 4) || fme_vats_target_dead(rd32(R_ebp - 4), 0))) goto L_94929a; }
+89f761 { void fme_vats_disarm(uint32_t); fme_vats_disarm(R_ecx); }
+# TESObjectWEAP::Fire: use the shooter for ammo lookup and AddItem. Only the player gets the perk roll.
+5231af { extern int fme_npc_casings; if (fme_npc_casings && R_edx) { R_eax = R_edx; goto L_5231ba; } }
+52320c { extern int fme_npc_casings; if (fme_npc_casings && R_eax != rd32(R_ebp - 0x2c)) goto L_523211; }
+5232a7 { extern int fme_npc_casings; if (fme_npc_casings) { R_ecx = rd32(R_ebp - 0x2c); R_edx = rd32(R_ecx); goto L_5232b5; } }
+# Replace the single chance test and push of one casing with a roll per round in the burst.
+523241 { extern int fme_burst_casings; if (fme_burst_casings) goto L_523253; }
+52329c { extern int fme_burst_casings; uint32_t fme_casing_count(uint32_t, uint32_t, float); if (fme_burst_casings) { uint32_t count_ = fme_casing_count(rd32(R_ebp - 0x238), rd32(R_ebp - 0x2c), rdf(R_ebp - 0x88)); if (!count_) goto L_5232bd; R_esp -= 4; wr32(R_esp, count_); goto L_52329e; } }
+# Filter VATS candidates before the ordinary process-level check.
+7f5420 { int fme_vats_skip_friendly(uint32_t); if (fme_vats_skip_friendly(R_ecx)) goto L_7f544e; }
+# Refresh HUD visibility on killcam transitions and mask only the selected bits during recalculation.
+93e735 { void fme_killcam_refresh(void); fme_killcam_refresh(); }
+93e82b { void fme_killcam_refresh(void); fme_killcam_refresh(); }
+771b2d { uint32_t fme_killcam_visibility(uint32_t); R_ecx = fme_killcam_visibility(R_ecx); }
+# itr: after a successful VATSMenu update and after the actor's armor ratings have been reset.
+7ed34e { void fme_itr_vats_projectile(uint32_t); if (R_eax & 0xff) fme_itr_vats_projectile(rd32(R_ebp - 0x250)); }
+8d4ea5 { void fme_itr_reset_armor(uint32_t); fme_itr_reset_armor(rd32(R_ebp - 4)); }
+# itr: skip the second GMST read only for the Stimpak slot of the combat item caller.
+99a89e { int fme_itr_keep_stimpak_delay(uint32_t, uint32_t); if (fme_itr_keep_stimpak_delay(rd32(R_ebp + 4), rd32(R_ebp - 4))) goto L_99a8ad; }
+# JIP bProjImpactDmgFix: when skipping SetFlag, pop its two thiscall arguments.
+9b7e14 { int fme_jip_skip_missile_flag(uint32_t, uint32_t); if (fme_jip_skip_missile_flag(R_ecx, rd32(R_esp + 4))) { R_esp += 8; goto L_9b7e19; } }

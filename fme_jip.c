@@ -3935,6 +3935,20 @@ static pthread_mutex_t shader_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void fme_early_render_config_init(void);
 int fme_third_person_aim_blend = -1;
 int fme_lod_use_specular, fme_hnvse_merge_regions, fme_moonlight_phase;
+int fme_jip_ignore_dtdr, fme_jip_proj_impact_dmg;
+int fme_jg_no_muzzle_cooldown;
+int fme_weightless_worn_armor, fme_weightless_worn_pa, fme_npc_diff_fix, fme_skip_intro_video;
+int fme_crouch_equip, fme_burst_casings, fme_npc_casings;
+static int fme_vats_shift_filter, fme_vats_hide_friendly;
+static uint32_t fme_killcam_mask;
+int fme_vats_stop_burst;
+static int fme_vats_stop_follow, fme_vats_dequeue_disarm;
+static int fme_player_melee_no_scale, fme_player_ranged_no_scale;
+int fme_itr_kill_actor_xp_fix, fme_itr_los_crash_fix, fme_itr_slowmo_physics_fix;
+int fme_itr_vats_projectile_fix, fme_itr_armor_dtdr_fix, fme_itr_combat_item_timer_fix;
+static int early_phase4_loaded;
+static pthread_mutex_t phase4_config_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int n_hnvse_merges;
 
 typedef struct {
     char name[0x100];
@@ -5491,6 +5505,10 @@ static void opt_patches_init(void) {
         snprintf(p, sizeof p, "%s/Data/NVSE/Plugins/jip_nvse.ini", rt_game_dir);
         opt_patches_load_file(p);
     }
+    int dtdr = opt_patch_find("bIgnoreDTDRFix");
+    fme_jip_ignore_dtdr = (dtdr >= 0 && opt_patches[dtdr].val != 0);
+    int proj_dmg = opt_patch_find("bProjImpactDmgFix");
+    fme_jip_proj_impact_dmg = (proj_dmg >= 0 && opt_patches[proj_dmg].val != 0);
 }
 int fme_opt_patch(const char *name) {
     opt_patches_init();
@@ -5509,6 +5527,10 @@ static int c_setoptionalpatch(const FMECall *c, double *r) {
     opt_patches_init();
     if (a[0].s[0]) {
         opt_patch_set_raw(a[0].s, (int)a[1].u);
+        if (!strcasecmp(opt_patch_canon(a[0].s), "bIgnoreDTDRFix"))
+            fme_jip_ignore_dtdr = ((int)a[1].u != 0);
+        if (!strcasecmp(opt_patch_canon(a[0].s), "bProjImpactDmgFix"))
+            fme_jip_proj_impact_dmg = ((int)a[1].u != 0);
         *r = 1;
     }
     return 1;
@@ -5701,12 +5723,22 @@ int fme_save_ini(const char *file) {
 // invokes ReloadPluginConfig. Only enable the implemented toggle when its
 // config explicitly requests it. Never choose a response to a multi-way prompt.
 static int itr_quick_close = -1;
+static int itr_bool(const char *key) {
+    IniVal *entry = ini_find("itr-nvse.ini", "Tweaks", key, 0);
+    return entry && atoi(entry->val) != 0;
+}
 int fme_reload_itr(void) {
     const char *file = "itr-nvse.ini";
     fme_clear_ini(file);
     ini_load(file);
     IniVal *entry = ini_find(file, "Tweaks", "bMessageBoxQuickClose", 0);
     itr_quick_close = entry && atoi(entry->val) != 0;
+    fme_itr_kill_actor_xp_fix = itr_bool("bKillActorXPFix");
+    fme_itr_los_crash_fix = itr_bool("bGetLineOfSightCrashFix");
+    fme_itr_slowmo_physics_fix = itr_bool("bSlowMotionPhysicsFix");
+    fme_itr_vats_projectile_fix = itr_bool("bVATSProjectileFix");
+    fme_itr_armor_dtdr_fix = itr_bool("bArmorDTDRFix");
+    fme_itr_combat_item_timer_fix = itr_bool("bCombatItemTimerFix");
     if (getenv("FME_EVENT_TRACE") && entry && fx && fx->log)
         fx->log("itr: quick close = %d", itr_quick_close);
     return entry != NULL;
@@ -7595,6 +7627,27 @@ int fme_lff_active(void) {
     return fme_lod_flicker_fix;
 }
 
+static void fme_early_phase4_config_init(void) {
+    if (early_phase4_loaded || !rt_game_dir[0]) return;
+    pthread_mutex_lock(&phase4_config_mutex);
+    if (early_phase4_loaded) {
+        pthread_mutex_unlock(&phase4_config_mutex);
+        return;
+    }
+    if (!fx) fx = fme_api();
+    const char *hnvse = "../NVSE/Plugins/hNVSE.ini";
+    if (data_file_exists("NVSE/Plugins/hNVSE.ini")) {
+        ini_load(hnvse);
+        fme_hnvse_merge_regions = tweak_number(hnvse, "Main", "bMergeRegionLists", 1) != 0;
+    } else {
+        fme_hnvse_merge_regions = 0;
+    }
+    ini_load_stewie();
+    fme_skip_intro_video = tweak_number(stewie_path, "Tweaks", "bSkipIntroVideo", 0) != 0;
+    early_phase4_loaded = 1;
+    pthread_mutex_unlock(&phase4_config_mutex);
+}
+
 void fme_load_native_fixes(void) {
     itr_startup();
     ini_load_stewie();
@@ -7612,6 +7665,22 @@ void fme_load_native_fixes(void) {
     fme_kill_source = OPTION("bFixKillChallengeSourceWeapon");
     fme_blast_direction = OPTION("bExplosionKnockbackDirectionFix");
     fme_real_hold = OPTION("bPipboyLightAndHolsteringIgnoreTimescale");
+    fme_weightless_worn_armor = OPTION("bWeightlessWornArmor");
+    fme_weightless_worn_pa = OPTION("bWeightlessWornPowerArmor");
+    fme_npc_diff_fix = OPTION("bDifficultyDoesntAffectNPCToNPCDamage");
+    fme_crouch_equip = OPTION("bCrouchWhileEquippingWeapons");
+    fme_burst_casings = OPTION("bAmmoBurstCaseCountFix");
+    fme_npc_casings = OPTION("bNPCsEarnAmmoCasings");
+    fme_vats_shift_filter = OPTION("bShiftIgnoresFriendlyVATS");
+    fme_vats_hide_friendly = tweak_number(stewie_path, "VATS", "bHideFriendliesByDefault", 0) != 0;
+    fme_killcam_mask = (OPTION("bHideHealthbarInKillcams") ? 0x08u : 0) |
+                       (OPTION("bHideCrosshairInKillcams") ? 0x40u : 0);
+    fme_vats_stop_follow = OPTION("bVATSStopFollowingDeadTargets");
+    fme_vats_stop_burst = OPTION("bVATSStopBurstIfTargetDead");
+    fme_vats_dequeue_disarm = OPTION("bVATSDequeueWeaponShotsOnDisarm");
+    fme_player_melee_no_scale = OPTION("bPlayerMeleeDamageIgnoresScale");
+    fme_player_ranged_no_scale = OPTION("bPlayerNonMeleeDamageIgnoresScale");
+    fme_skip_intro_video = OPTION("bSkipIntroVideo");
     double interval = tweak_number(stewie_path, "Detection Light Timer", "fIntervalTimer", .25);
     fme_light_interval = OPTION("bMoreFrequentNPCLightUpdates") && interval > 0 && interval <= 60 ? interval : 0;
 #undef OPTION
@@ -7665,6 +7734,7 @@ void fme_load_native_fixes(void) {
     } else {
         fme_hnvse_merge_regions = 0;
     }
+    early_phase4_loaded = 1;
     const char *moonlight = "../NVSE/Plugins/MoonlightNVSE.ini";
     if (data_file_exists("NVSE/Plugins/MoonlightNVSE.ini")) {
         ini_load(moonlight);
@@ -7705,7 +7775,218 @@ void fme_load_native_fixes(void) {
                     fme_shader_loader, fme_lod_flicker_fix, fme_allow_unsafe_shaders, fme_local_map_res,
                     fme_third_person_aim_blend, fme_lod_use_specular, fme_hnvse_merge_regions,
                     fme_moonlight_phase);
+        if (fme_hnvse_merge_regions || fme_third_person_aim_blend > 0 || fme_jip_ignore_dtdr ||
+            fme_jg_no_muzzle_cooldown || fme_weightless_worn_armor || fme_weightless_worn_pa ||
+            fme_npc_diff_fix || fme_skip_intro_video || fme_itr_kill_actor_xp_fix ||
+            fme_itr_los_crash_fix || fme_itr_slowmo_physics_fix)
+            fx->log("native phase4: hNVSE=%d (%d merges), 3pAim=%d, ignoreDTDR=%d, noMuzzleCD=%d, weightlessArmor=%d/%d, npcDiff=%d, skipIntro=%d, itrKillXP=%d, itrLOS=%d, itrSlowMo=%d",
+                    fme_hnvse_merge_regions, n_hnvse_merges, fme_third_person_aim_blend, fme_jip_ignore_dtdr,
+                    fme_jg_no_muzzle_cooldown, fme_weightless_worn_armor, fme_weightless_worn_pa,
+                    fme_npc_diff_fix, fme_skip_intro_video, fme_itr_kill_actor_xp_fix,
+                    fme_itr_los_crash_fix, fme_itr_slowmo_physics_fix);
+        if (fme_itr_vats_projectile_fix || fme_itr_armor_dtdr_fix ||
+            fme_itr_combat_item_timer_fix || fme_jip_proj_impact_dmg)
+            fx->log("native combat fixes: vatsProjectile=%d, armorDTDR=%d, combatTimer=%d, projImpactDmg=%d",
+                    fme_itr_vats_projectile_fix, fme_itr_armor_dtdr_fix,
+                    fme_itr_combat_item_timer_fix, fme_jip_proj_impact_dmg);
+        if (fme_vats_shift_filter || fme_killcam_mask || fme_crouch_equip ||
+            fme_burst_casings || fme_npc_casings || fme_vats_stop_follow ||
+            fme_vats_stop_burst || fme_vats_dequeue_disarm || fme_player_melee_no_scale || fme_player_ranged_no_scale)
+            fx->log("native combat: crouchEquip=%d, burstCasings=%d, npcCasings=%d, vatsStopFollow=%d, vatsStopBurst=%d, vatsDisarm=%d, playerNoScale=%d/%d, vatsShift=%d/%d, killcamMask=0x%x",
+                    fme_crouch_equip, fme_burst_casings, fme_npc_casings, fme_vats_stop_follow,
+                    fme_vats_stop_burst, fme_vats_dequeue_disarm, fme_player_melee_no_scale, fme_player_ranged_no_scale,
+                    fme_vats_shift_filter, fme_vats_hide_friendly, fme_killcam_mask);
     }
+}
+
+// ---- Phase 4 hook handlers -----------------------------------------------------------------------
+int fme_early_skip_intro(void) {
+    fme_early_phase4_config_init();
+    return fme_skip_intro_video;
+}
+void fme_hnvse_merge_xclr(uint32_t extra_list, uint32_t new_list) {
+    fme_early_phase4_config_init();
+    if (!fme_hnvse_merge_regions || !ptr_ok(extra_list) || !ptr_ok(new_list) || !fx) return;
+    uint32_t ex = fx->call_this(0x410220, extra_list, 1, (uint32_t[]){4});
+    if (!ptr_ok(ex)) return;
+    uint32_t old_list = rds32(ex + 0x0c);
+    if (!ptr_ok(old_list) || old_list == new_list) return;
+    uint32_t node = old_list + 4;
+    for (unsigned i = 0; i < 256 && ptr_ok(node); i++) {
+        uint32_t region = rds32(node);
+        if (ptr_ok(region)) fx->call_this(0x4f6600, new_list, 1, &region);
+        node = rds32(node + 4);
+    }
+    n_hnvse_merges++;
+    if ((n_hnvse_merges == 1 || n_hnvse_merges == 25 || n_hnvse_merges == 100) && fx->log)
+        fx->log("hNVSE: merged %d XCLR cell region list(s)", n_hnvse_merges);
+}
+void fme_third_person_aim_fix(uint32_t shooter, uint32_t yaw_addr, uint32_t pitch_addr) {
+    if (fme_third_person_aim_blend <= 0 || !ptr_ok(yaw_addr) || !ptr_ok(pitch_addr) || !fx) return;
+    uint32_t pc = rds32(0x11dea3c);
+    if (!ptr_ok(pc) || shooter != pc) return;
+    if (rds8(pc + 0x64b) == 0) return;
+    if (fx->call_this(0x44ddc0, 0x11f2250, 0, NULL) == 4) return;
+    float t = (float)fme_third_person_aim_blend / 100.0f;
+    if (t > 1.0f) t = 1.0f;
+    float muzzle_yaw = rdsf(yaw_addr), muzzle_pitch = rdsf(pitch_addr);
+    float pc_yaw = rdsf(pc + 0x2c) + rdsf(pc + 0x6e4);
+    float pc_pitch = rdsf(pc + 0x24);
+    float dy = atan2f(sinf(pc_yaw - muzzle_yaw), cosf(pc_yaw - muzzle_yaw));
+    wrsf(yaw_addr, muzzle_yaw + dy * t);
+    wrsf(pitch_addr, muzzle_pitch + (pc_pitch - muzzle_pitch) * t);
+}
+int fme_hit_ignores_dtdr(uint32_t hit_data) {
+    if (!fme_jip_ignore_dtdr || !ptr_ok(hit_data)) return 0;
+    uint32_t weap = rds32(hit_data + 0x30);
+    return ptr_ok(weap) && (rds8(weap + 0x100) & 0x08) != 0;
+}
+int fme_worn_armor_weightless(uint32_t armor) {
+    if (!ptr_ok(armor)) return 0;
+    if (fme_weightless_worn_armor) return 1;
+    return fme_weightless_worn_pa && (rds8(armor + 0x78) & 0x20) != 0;
+}
+int fme_skip_npc_difficulty(uint32_t is_target_pc, uint32_t attacker) {
+    if (!fme_npc_diff_fix || is_target_pc || !ptr_ok(attacker) || !fx) return 0;
+    uint32_t pc = rds32(0x11dea3c);
+    if (attacker == pc) return 0;
+    uint32_t vt = rds32(attacker);
+    uint32_t fn = ptr_ok(vt) ? rds32(vt + 0x360) : 0;
+    if (fn && (fx->call_this(fn, attacker, 0, NULL) & 0xff)) return 0;
+    return 1;
+}
+int fme_ignore_player_damage_scale(uint32_t attacker, int melee) {
+    if (!(melee ? fme_player_melee_no_scale : fme_player_ranged_no_scale)) return 0;
+    return ptr_ok(attacker) && attacker == player();
+}
+
+int fme_vats_skip_friendly(uint32_t actor) {
+    if (!fme_vats_shift_filter || !ptr_ok(actor)) return 0;
+    int shift = fme_key_down(42) || fme_key_down(54);
+    return shift != fme_vats_hide_friendly && !compass_hostile(actor);
+}
+
+void fme_killcam_refresh(void) {
+    if (fme_killcam_mask && fx && fx->call)
+        fx->call(0x771700, 1, (uint32_t[]){1}); // HUDMainMenu::UpdateVisibilityState(RECALCULATE)
+}
+
+uint32_t fme_killcam_visibility(uint32_t flags) {
+    uint32_t pc = fme_killcam_mask ? player() : 0;
+    if (ptr_ok(pc) && rdsf(pc + 0xe18) != 0.0f) flags &= ~fme_killcam_mask;
+    return flags;
+}
+
+// The camera uses IsDying(true). Burst fire uses IsDying(false) and can also target objects.
+int fme_vats_target_dead(uint32_t action, int camera) {
+    if (!(camera ? fme_vats_stop_follow : fme_vats_stop_burst) || !ptr_ok(action) || !fx || !fx->call_this) return 0;
+    uint32_t ref = rds32(action + 0xc);
+    if (!ptr_ok(ref) || (camera && !is_actor(ref))) return 0;
+    uint32_t vt = rds32(ref), arg = camera != 0;
+    uint32_t fn = ptr_ok(vt) ? rds32(vt + 0x22c) : 0;
+    return fn && (fx->call_this(fn, ref, 1, &arg) & 0xff);
+}
+
+void fme_vats_disarm(uint32_t actor) {
+    if (!fme_vats_dequeue_disarm || !ptr_ok(actor) || !fx || !fx->call_this ||
+        !rds32(0x11f2258) || rds32(0x11f21cc) != actor) return;
+    // VATSCameraData embeds the list head. Keep the current node in place and
+    // recheck the promoted successor, including consecutive weapon shots.
+    uint32_t node = 0x11f2250;
+    while (ptr_ok(node)) {
+        uint32_t action = rds32(node), next = rds32(node + 4);
+        if (next && (!ptr_ok(next) || next == node)) break;
+        if (!ptr_ok(action) || rds32(action + 0xc) != actor || rds32(action + 0x10) != UINT32_MAX) {
+            node = next;
+            continue;
+        }
+        fx->call_this(0x9c8870, action, 1, (uint32_t[]){1}); // deleting destructor
+        wrs32(node, next ? rds32(next) : 0);
+        if (!next) break;
+        wrs32(node + 4, rds32(next + 4));
+        vlist_free(next);
+    }
+}
+
+uint32_t fme_casing_count(uint32_t weapon, uint32_t actor, float chance) {
+    if (!ptr_ok(weapon) || !ptr_ok(actor) || !fx || !fx->call || !fx->call_this) return 0;
+    int clip = 1;
+    uint32_t process = rds32(actor + 0x68);
+    uint32_t vt = ptr_ok(process) ? rds32(process) : 0;
+    uint32_t fn = ptr_ok(vt) ? rds32(vt + 0x14c) : 0; // BaseProcess::GetAmmoInfo
+    uint32_t ammo = fn ? fx->call_this(fn, process, 0, NULL) : 0;
+    if (ptr_ok(ammo)) clip = (int32_t)rds32(ammo + 4);
+    int rounds = rds8(weapon + 0x102);
+    if (clip < rounds) rounds = clip;
+    if (rounds <= 0) return 0;
+    uint32_t rng = fx->call(0x476c00, 0, NULL), limit = 100, count = 0;
+    if (!ptr_ok(rng)) return 0;
+    for (int i = 0; i < rounds; i++)
+        if (chance >= fx->call_this(0xaa5230, rng, 1, &limit)) count++;
+    return count;
+}
+
+// The VATS menu has already populated its target list. Only kind 2 (projectile)
+// needs the hit chance and its derived UI values refreshed on each body part.
+void fme_itr_vats_projectile(uint32_t menu) {
+    if (!fme_itr_vats_projectile_fix || !ptr_ok(menu) || !fx || !fx->call_this) return;
+    uint32_t ref = rds32(0x11f21cc);
+    if (!ptr_ok(ref)) return;
+    uint32_t entry = fx->call_this(0x7f3c90, menu, 1, &ref);
+    uint32_t target = ptr_ok(entry) ? rds32(entry) : 0;
+    if (!ptr_ok(target) || rds32(target + 4) != 2) return;
+    uint32_t node = target + 8;
+    for (unsigned i = 0; ptr_ok(node) && i < 256; i++) {
+        uint32_t part = rds32(node);
+        if (!ptr_ok(part)) break;
+        wrsf(part + 0x24, 1.0f);
+        wrs8(part + 0x2d, 1);
+        fx->call_this(0x7f1290, menu, 1, &node);
+        fpop(&(FMECall){.cpu = rt_cpu()});
+        node = rds32(node + 4);
+    }
+}
+
+// ResetArmorRating has cleared the actor's own values. The high process
+// also caches Damage Threshold (76) and Damage Resistance (18).
+void fme_itr_reset_armor(uint32_t actor) {
+    if (!fme_itr_armor_dtdr_fix || !ptr_ok(actor) || !rds32(actor + 0xc) || !fx || !fx->call_this) return;
+    uint32_t process = rds32(actor + 0x68);
+    if (!ptr_ok(process) || rds32(process + 0x28) != 0) return;
+    fx->call_this(0x900780, process, 1, (uint32_t[]){76});
+    fx->call_this(0x900780, process, 1, (uint32_t[]){18});
+}
+
+// The first case falls through and overwrites the Stimpak delay with the
+// second item's GMST. Keep the live value already read by the game.
+int fme_itr_keep_stimpak_delay(uint32_t caller, uint32_t slot) {
+    return fme_itr_combat_item_timer_fix && caller == 0x9dab66 && slot == 0;
+}
+
+// JIP replaces just the 0x8000 flag update during missile initialization.
+// Preserve existing bits unless the original request sets it on a projectile
+// that pins limbs. The separate explosion flag update still runs.
+int fme_jip_skip_missile_flag(uint32_t missile, uint32_t set) {
+    if (!fme_jip_proj_impact_dmg || !ptr_ok(missile)) return 0;
+    uint32_t base = rds32(missile + 0x20);
+    return !(set & 0xff) || !ptr_ok(base) || !(rds8(base + 0x61) & 1);
+}
+
+int fme_itr_skip_kill_xp(uint32_t target) {
+    if (!fme_itr_kill_actor_xp_fix || !ptr_ok(target)) return 0;
+    uint32_t pc = rds32(0x11dea3c);
+    if (target == pc) return 1;
+    uint32_t ls = rds32(target + 0x108);
+    return ls == 1 || ls == 2;
+}
+int fme_itr_los_unsafe(uint32_t actor, uint32_t target) {
+    if (!fme_itr_los_crash_fix) return 0;
+    if (!ptr_ok(actor) || !ptr_ok(target)) return 1;
+    if (!ptr_ok(rds32(actor + 0x40)) || !ptr_ok(rds32(target + 0x40))) return 1;
+    uint32_t pc = rds32(0x11dea3c);
+    if (actor == pc && !ptr_ok(rds32(0x11dea0c))) return 1;
+    if (actor != pc && !ptr_ok(rds32(actor + 0x68))) return 1;
+    return 0;
 }
 
 // NiAlphaProperty explicitly requests blending with bit 0. A mesh with
@@ -8889,7 +9170,10 @@ static void jg_patches_init(void) {
     // The VNV plugin defaults 3, 4 and 5 to true when a preset omits them.
     memset(jg_patch, 0, sizeof jg_patch);
     jg_patch[1] = jg_patch[8] = 1;
-    if (!data_file_exists("NVSE/Plugins/JohnnyGuitar.ini")) return;
+    if (!data_file_exists("NVSE/Plugins/JohnnyGuitar.ini")) {
+        fme_jg_no_muzzle_cooldown = jg_patch[6] != 0;
+        return;
+    }
     ini_load(jg);
     jg_patch[3] = tweak_number(jg, "MAIN", "bFixFleeing", 1) != 0;
     jg_patch[4] = tweak_number(jg, "MAIN", "bFixItemStackCount", 1) != 0;
@@ -8897,6 +9181,7 @@ static void jg_patches_init(void) {
     jg_patch[6] = tweak_number(jg, "MAIN", "bNoMuzzleFlashCooldown", 0) != 0;
     jg_patch[7] = tweak_number(jg, "MAIN", "bReset3rdPersonCamera", 0) != 0;
     jg_patch[8] = tweak_number(jg, "MAIN", "bJIPFixes", 1) != 0;
+    fme_jg_no_muzzle_cooldown = jg_patch[6] != 0;
 }
 static int c_get_johnny_patch(const FMECall *c, double *r) {
     ARGS(1);
