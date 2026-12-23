@@ -188,7 +188,11 @@ enum {
 };
 static int nevh[EV_KINDS];   // defined with the events, further down
 static void msgbox_frame(void);
+static void itr_door_update(int reset);
+static void jg_camera_frame(void);
 void fme_events_frame(void) {
+    itr_door_update(0);
+    jg_camera_frame();
     msgbox_frame();
     {
         void fme_invrefs_frame(void);
@@ -3859,7 +3863,10 @@ static struct {
 } nosave[256];
 static int n_nosave;
 static void fme_ttw_util_reset(void);
+static void reset_native_state(void);
 void fme_nosave_reset(void) {
+    reset_native_state();
+    itr_door_update(1);
     n_nosave = 0;
     fme_ttw_util_reset();
     vnv_reset();
@@ -3946,6 +3953,11 @@ static int fme_vats_stop_follow, fme_vats_dequeue_disarm;
 static int fme_player_melee_no_scale, fme_player_ranged_no_scale;
 int fme_itr_kill_actor_xp_fix, fme_itr_los_crash_fix, fme_itr_slowmo_physics_fix;
 int fme_itr_vats_projectile_fix, fme_itr_armor_dtdr_fix, fme_itr_combat_item_timer_fix;
+static uint32_t fme_last_combat_xp_ms;
+static int itr_door_distance = 140, itr_door_timeout = 8000;
+int fme_itr_save_size, fme_itr_lockpick_karma, fme_itr_door_pinch;
+int fme_itr_door_ownership, fme_itr_music_reset, fme_itr_detection_guard;
+int fme_itr_pathing_guard, fme_itr_navmesh_guard, fme_itr_havok_guard;
 static int early_phase4_loaded;
 static pthread_mutex_t phase4_config_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int n_hnvse_merges;
@@ -5515,6 +5527,140 @@ int fme_opt_patch(const char *name) {
     int i = opt_patch_find(name);
     return i >= 0 ? opt_patches[i].val : 0;
 }
+// The three menus have different callbacks but the same modifier priority.
+// A zero result leaves the vanilla threshold and quantity dialog in charge.
+int fme_jip_quantity(int count) {
+    if (count <= 0 || !fme_opt_patch("bQttSelect")) return 0;
+    if (fme_key_down(29) || fme_key_down(157)) return 1;
+    return (fme_key_down(42) || fme_key_down(54)) ? count : 0;
+}
+
+int fme_jip_modulate(uint32_t ref) {
+    if (!fme_opt_patch("bVoiceModulationFix") || !ptr_ok(ref)) return 0;
+    uint32_t base = rds32(ref + 0x20);
+    return ptr_ok(base) && !(rds8(base + 9) & 0x20);
+}
+
+// Apply all three pending AV changes before the normal hardcore tick. The
+// original update sees zero deltas, so it cannot apply the changes twice.
+void fme_jip_needs(uint32_t pc) {
+    if (!ptr_ok(pc) || !fme_opt_patch("bHardcoreNeedsFix")) return;
+    for (int i = 0; i < 12; i += 4) {
+        uint32_t value = pc + 0x5d4 + i, delta = pc + 0x49c + i;
+        wrsf(value, fmaxf(0, rdsf(value) + rdsf(delta)));
+        wrsf(delta, 0);
+    }
+}
+
+// Keep fractional hours and days between ticks. Rebase after loading a save,
+// waiting, fast travel or an external edit to either global.
+static struct {
+    uint32_t owner;
+    double hour, days;
+} jip_time;
+
+int fme_jip_clock(uint32_t globals, float seconds) {
+    static const int lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (!ptr_ok(globals) || !fme_opt_patch("bGameDaysPassedFix")) {
+        jip_time.owner = 0;
+        return 0;
+    }
+    uint32_t fields[6];
+    for (int i = 0; i < 6; i++) {
+        uint32_t global = rds32(globals + i * 4);
+        if (!ptr_ok(global)) return 0;
+        fields[i] = global + 0x24;
+    }
+    double hour = rdsf(fields[3]), days = rdsf(fields[4]);
+    double advance = (double)seconds * rdsf(fields[5]) / 3600.0;
+    float m = rdsf(fields[1]), d = rdsf(fields[2]);
+    if (!(advance >= 0 && advance <= 24 * 366 && hour >= 0 && hour <= 24 * 366 &&
+          m >= 0 && m < 12 && d >= 1 && d <= 31 && isfinite(days))) return 0;
+    if (!rds8(globals + 0x1c) && globals == jip_time.owner &&
+        hour == (float)jip_time.hour && days == (float)jip_time.days) {
+        hour = jip_time.hour;
+        days = jip_time.days;
+    } else {
+        wrs8(globals + 0x1c, 0);
+        days = trunc(days) + hour / 24.0;
+    }
+    hour += advance;
+    days += advance / 24.0;
+    if (hour > 24) {
+        int month = (int)m, day = (int)d;
+        do {
+            hour -= 24;
+            if (++day > lengths[month]) {
+                day = 1;
+                if (++month == 12) {
+                    month = 0;
+                    wrsf(fields[0], rdsf(fields[0]) + 1);
+                }
+            }
+        } while (hour > 24);
+        wrsf(fields[1], month);
+        wrsf(fields[2], day);
+        wrs32(globals + 0x18, rds32(globals + 0x18) + 1);
+    }
+    jip_time.owner = globals;
+    jip_time.hour = hour;
+    jip_time.days = days;
+    wrsf(fields[3], (float)hour);
+    wrsf(fields[4], (float)days);
+    return 1;
+}
+
+// Own one extra reference for the lifetime of the guest, like JIP's static
+// smart pointer. Reuse it when the player controller is constructed again.
+static uint32_t jip_shape_ref;
+static float jip_standing[5][4];
+static int jip_crouched;
+
+static uint32_t jip_vertices(uint32_t shape) {
+    uint32_t data = ptr_ok(shape) ? rds32(shape + 8) : 0;
+    return ptr_ok(data) ? rds32(data + 0x40) : 0;
+}
+
+uint32_t fme_jip_player_shape(uint32_t context, uint32_t controller, uint32_t stack) {
+    if (!fme_opt_patch("bSneakBoundingBoxFix") || !ptr_ok(context) || !ptr_ok(controller) ||
+        !fx || !fx->call || !fx->call_this || !fx->alloc) return 0;
+    uint32_t node = rds32(context + 0x80);
+    uint32_t actor = ptr_ok(node) ? rds32(node + 0xcc) : 0;
+    if (!ptr_ok(actor) || actor != player()) return 0;
+    if (jip_shape_ref) return jip_shape_ref;
+    // This hook runs before the original PUSH, with no return address on
+    // the stack. The two vectors start 8 and 28 bytes past the radius.
+    uint32_t args[] = {stack + 0x2c, stack + 0x40, rds32(stack + 0x24), rds32(controller + 0x470)};
+    uint32_t shape = fx->call(0xc70de0, 4, args);
+    uint32_t vertices = jip_vertices(shape);
+    if (!ptr_ok(vertices)) return 0;
+    uint32_t ref = fx->alloc(4);
+    if (!ptr_ok(ref)) return 0;
+    wrs32(ref, 0);
+    fx->call_this(0x66b0d0, ref, 1, &shape);
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 4; j++)
+            jip_standing[i][j] = rdsf(vertices + 0x20 + i * 0x30 + j * 4);
+    jip_shape_ref = ref;
+    return ref;
+}
+
+void fme_jip_sneak(uint32_t pc) {
+    if (!jip_shape_ref || !ptr_ok(pc)) return;
+    uint32_t movement = rds32(pc + 0x190);
+    if (!ptr_ok(movement)) return;
+    int sneak = fme_opt_patch("bSneakBoundingBoxFix") && (rds32(movement + 0x94) & 0xc00) == 0x400;
+    if (sneak == jip_crouched) return;
+    uint32_t vertices = jip_vertices(rds32(jip_shape_ref));
+    if (!ptr_ok(vertices)) return;
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 4; j++) {
+            float z = jip_standing[i][j];
+            wrsf(vertices + 0x20 + i * 0x30 + j * 4, sneak && z >= 0 ? z - 6 : z);
+        }
+    jip_crouched = sneak;
+}
+
 static int c_getoptionalpatch(const FMECall *c, double *r) {
     ARGS(1);
     opt_patches_init();
@@ -5739,6 +5885,22 @@ int fme_reload_itr(void) {
     fme_itr_vats_projectile_fix = itr_bool("bVATSProjectileFix");
     fme_itr_armor_dtdr_fix = itr_bool("bArmorDTDRFix");
     fme_itr_combat_item_timer_fix = itr_bool("bCombatItemTimerFix");
+    // bAltTabMute is already provided by FNVApp focus handling.
+    fme_itr_save_size = itr_bool("bSaveFileSize");
+    fme_itr_lockpick_karma = itr_bool("bLockpickOwnerKarmaFix");
+    fme_itr_door_pinch = itr_bool("bDoorPinchFix");
+    IniVal *distance = ini_find(file, "DoorPinchFix", "iDistance", 0);
+    IniVal *timeout = ini_find(file, "DoorPinchFix", "iTimeoutMs", 0);
+    itr_door_distance = distance ? atoi(distance->val) : 140;
+    itr_door_timeout = timeout ? atoi(timeout->val) : 8000;
+    if (itr_door_distance < 32) itr_door_distance = 32;
+    if (itr_door_timeout < 1000) itr_door_timeout = 1000;
+    fme_itr_door_ownership = itr_bool("bDoorPackageOwnershipFix");
+    fme_itr_music_reset = itr_bool("bMusicResetOnLoad");
+    fme_itr_detection_guard = itr_bool("bDetectionFollowerCrashFix");
+    fme_itr_pathing_guard = itr_bool("bPathingNullActorFix");
+    fme_itr_navmesh_guard = itr_bool("bNavMeshInfoCrashFix");
+    fme_itr_havok_guard = itr_bool("bInitHavokCrashFix");
     if (getenv("FME_EVENT_TRACE") && entry && fx && fx->log)
         fx->log("itr: quick close = %d", itr_quick_close);
     return entry != NULL;
@@ -6275,6 +6437,7 @@ static void vnv_reset(void) {
     memset(cells, 0, sizeof cells);
     nlater = 0;
     emittance_weather = 0;
+    fme_last_combat_xp_ms = 0;
     pthread_mutex_lock(&vmu);
     npending = 0;
     for (int k = 0; k < V_EVENT_COUNT; k++) {
@@ -7568,13 +7731,69 @@ static double tweak_number(const char *file, const char *section, const char *ke
 }
 int fme_vats_lag, fme_weapon_timer, fme_muzzle_light, fme_vats_cancel;
 int fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake;
+int fme_fast_title, fme_no_name_limit, fme_cancel_opposites;
+int fme_remove_downloads, fme_no_min_companion_dist, fme_strength_all_throwables;
+int fme_reload_jams_agility, fme_npc_limb_fall_dmg;
+static int fme_agi_move_speed, fme_agi_move_player, fme_agi_move_npcs;
+static double fme_agi_move_mult;
+static int fme_hidden_frags;
+static int fme_no_xp_in_combat;
+static uint32_t fme_combat_xp_delay_ms;
+static int fme_no_disarm_companions;
+static int fme_skip_skill_menu_opt;
+static int instant_continue, skip_load_confirmation, load_main_only, unlocked_zones;
+static int wait_real_time;
+static double wait_seconds;
+
+int fme_instant_continue(void) {
+    if (!instant_continue || !fx || !fx->call) return 0;
+    fx->call(0x7d3190, 0, NULL);
+    return 1;
+}
+
+static int skip_load_prompt(uint32_t menu) {
+    if (!skip_load_confirmation || !ptr_ok(menu)) return 0;
+    uint32_t flags = rds32(menu + 0x1a8);
+    // Never auto-confirm deletion or overwriting a save.
+    return !(flags & (0x2000 | 8)) && (!load_main_only || !(flags & 1));
+}
+
+int fme_load_selected(uint32_t menu) {
+    if (!skip_load_prompt(menu) || !fx || !fx->call) return 0;
+    fx->call(0x7d3470, 0, NULL);
+    return 1;
+}
+
+int fme_skip_load_back(void) {
+    return skip_load_prompt(rds32(0x11daac0));
+}
+
+// Vanilla compares against one second. Keep FCOMP and its x87 stack effect.
+double fme_sleep_wait_elapsed(double elapsed) {
+    if (wait_seconds <= 0) return elapsed;
+    float scale = wait_real_time ? rdsf(0x11ac3a0) : 1;
+    if (scale > 0 && isfinite(scale)) elapsed /= scale;
+    return elapsed / wait_seconds;
+}
+
+int fme_scaled_zone_level(uint32_t zone) {
+    if (!unlocked_zones || !fx || !fx->call_this) return -1;
+    // BGSEncounterZone::CalcScaledLevel respects strict minimum levels and
+    // fLevelScalingMult without consulting or modifying the saved level.
+    if (!ptr_ok(zone) || !ptr_ok(player())) return 0;
+    return fx->call_this(0x526190, zone, 0, NULL) & 0xffff;
+}
+
 int fme_fast_hacking, fme_fast_save, fme_fast_dialog, fme_fast_lockpick;
 int fme_hide_harmless, fme_kill_source, fme_blast_direction, fme_real_hold;
 float fme_light_interval;
 _Atomic int fme_zlib_update;
 int fme_alpha_blend, fme_tex_effect, fme_patch_particles;
-static int jg_patches_loaded;
+static int jg_patches_loaded, jg_chem_duration;
 static int jg_patch[9];
+int fme_jg_load_interval, fme_jg_add_messages;
+static int jg_death_voice, jg_no_pain;
+static float jg_death_seconds, jg_previous_distance;
 static void jg_patches_init(void);
 
 static void fme_early_render_config_init(void) {
@@ -7656,6 +7875,17 @@ void fme_load_native_fixes(void) {
     jg_patches_loaded = 0;
     jg_patches_init();
 #define OPTION(key) (tweak_number(stewie_path, "Tweaks", key, 0) != 0)
+    instant_continue = OPTION("bInstantContinueButton");
+    skip_load_confirmation = OPTION("bSkipLoadSaveConfirmationPrompt");
+    load_main_only = tweak_number(stewie_path, "Skip Load Confirmation", "bMainMenuOnly", 0) != 0;
+    unlocked_zones = OPTION("bNoLockEncounterZoneLevels");
+    fme_cancel_opposites = OPTION("bLeftAndRightCancelEachOther");
+    fme_no_name_limit = OPTION("bNoPlayerNameLimit");
+    fme_fast_title = OPTION("bFasterTitleMenu");
+    if (fme_fast_title && tweak_number(stewie_path, "Faster Main Menu", "bSkipLoadScreenWait", 1))
+        fme_fast_title |= 2;
+    wait_real_time = tweak_number(stewie_path, "Sleep Wait", "bDontScaleWithTimescale", 1) != 0;
+    wait_seconds = OPTION("bFasterSleepWait") ? tweak_number(stewie_path, "Sleep Wait", "iWaitTimeMS", 300) * .001 : 0;
     fme_vats_cancel = OPTION("bLessRestrictiveVATSMenu");
     fme_fast_hacking = OPTION("bFasterHackingTransition");
     fme_fast_save = OPTION("bFasterSaveMenuClose");
@@ -7683,6 +7913,21 @@ void fme_load_native_fixes(void) {
     fme_skip_intro_video = OPTION("bSkipIntroVideo");
     double interval = tweak_number(stewie_path, "Detection Light Timer", "fIntervalTimer", .25);
     fme_light_interval = OPTION("bMoreFrequentNPCLightUpdates") && interval > 0 && interval <= 60 ? interval : 0;
+    fme_remove_downloads = OPTION("bRemoveDownloadsButton");
+    fme_no_min_companion_dist = OPTION("bNoMinCompanionMapDistance");
+    fme_strength_all_throwables = OPTION("bStrengthAffectsAllThrowables");
+    fme_reload_jams_agility = OPTION("bReloadJamsAffectedByAgility");
+    fme_agi_move_speed = OPTION("bAgilityScalesMovementSpeed");
+    fme_agi_move_player = tweak_number(stewie_path, "Agility Scales Movement Speed", "bPlayer", 1) != 0;
+    fme_agi_move_npcs = tweak_number(stewie_path, "Agility Scales Movement Speed", "bNPCs", 1) != 0;
+    fme_agi_move_mult = tweak_number(stewie_path, "Agility Scales Movement Speed", "fAgilityMovementSpeedMult", 0.02);
+    fme_hidden_frags = OPTION("bHiddenFragsFix");
+    fme_npc_limb_fall_dmg = OPTION("bNPCsTakeLimbFallDamage");
+    fme_no_xp_in_combat = OPTION("bNoXPBarInCombat");
+    double combat_xp_delay = tweak_number(stewie_path, "Combat XP", "iCombatXPDelayMS", 3000);
+    fme_combat_xp_delay_ms = combat_xp_delay > 0 ? (uint32_t)combat_xp_delay : 0;
+    fme_no_disarm_companions = OPTION("bNoDisarmCompanions");
+    fme_skip_skill_menu_opt = OPTION("bSkipSkillMenuIfNoPointsToAssign");
 #undef OPTION
     // Existing Wabbajack profiles omit native-only archives. Recognize the
     // Base plugin combination, with per-feature overrides in Data/Config.
@@ -7784,6 +8029,15 @@ void fme_load_native_fixes(void) {
                     fme_jg_no_muzzle_cooldown, fme_weightless_worn_armor, fme_weightless_worn_pa,
                     fme_npc_diff_fix, fme_skip_intro_video, fme_itr_kill_actor_xp_fix,
                     fme_itr_los_crash_fix, fme_itr_slowmo_physics_fix);
+        if (fme_itr_save_size || fme_jg_add_messages || fme_opt_patch("bGameDaysPassedFix"))
+            fx->log("native VNV fixes: saveSize=%d, doorPinch=%d, doorOwner=%d, karma=%d, music=%d, guards=%d/%d/%d/%d, JIP=%d/%d/%d/%d/%d/%d, JG=%d/%d/%d/%d/%d/%d/%d/%d",
+                    fme_itr_save_size, fme_itr_door_pinch, fme_itr_door_ownership, fme_itr_lockpick_karma,
+                    fme_itr_music_reset, fme_itr_detection_guard, fme_itr_pathing_guard, fme_itr_navmesh_guard,
+                    fme_itr_havok_guard, fme_opt_patch("bGameDaysPassedFix"), fme_opt_patch("bHardcoreNeedsFix"),
+                    fme_opt_patch("bNoFailedScriptLocks"), fme_opt_patch("bQttSelect"),
+                    fme_opt_patch("bVoiceModulationFix"), fme_opt_patch("bSneakBoundingBoxFix"),
+                    jg_patch[3], jg_patch[4], jg_patch[5], jg_patch[7], jg_no_pain, jg_death_voice,
+                    fme_jg_add_messages, fme_jg_load_interval);
         if (fme_itr_vats_projectile_fix || fme_itr_armor_dtdr_fix ||
             fme_itr_combat_item_timer_fix || fme_jip_proj_impact_dmg)
             fx->log("native combat fixes: vatsProjectile=%d, armorDTDR=%d, combatTimer=%d, projImpactDmg=%d",
@@ -7796,6 +8050,15 @@ void fme_load_native_fixes(void) {
                     fme_crouch_equip, fme_burst_casings, fme_npc_casings, fme_vats_stop_follow,
                     fme_vats_stop_burst, fme_vats_dequeue_disarm, fme_player_melee_no_scale, fme_player_ranged_no_scale,
                     fme_vats_shift_filter, fme_vats_hide_friendly, fme_killcam_mask);
+        if (fme_remove_downloads || fme_no_min_companion_dist || fme_strength_all_throwables ||
+            fme_reload_jams_agility || fme_agi_move_speed || fme_hidden_frags ||
+            fme_npc_limb_fall_dmg || fme_no_xp_in_combat || fme_no_disarm_companions ||
+            fme_skip_skill_menu_opt)
+            fx->log("native stewie: removeDownloads=%d, noMinCompanionDist=%d, strengthAllThrowables=%d, reloadJamsAgility=%d, agilityMoveSpeed=%d (%d/%d, %.3f), hiddenFrags=%d, npcLimbFallDamage=%d, noXPBarInCombat=%d (delay=%u), noDisarmCompanions=%d, skipSkillMenu=%d",
+                    fme_remove_downloads, fme_no_min_companion_dist, fme_strength_all_throwables,
+                    fme_reload_jams_agility, fme_agi_move_speed, fme_agi_move_player, fme_agi_move_npcs,
+                    fme_agi_move_mult, fme_hidden_frags, fme_npc_limb_fall_dmg, fme_no_xp_in_combat,
+                    fme_combat_xp_delay_ms, fme_no_disarm_companions, fme_skip_skill_menu_opt);
     }
 }
 
@@ -7858,6 +8121,85 @@ int fme_skip_npc_difficulty(uint32_t is_target_pc, uint32_t attacker) {
 int fme_ignore_player_damage_scale(uint32_t attacker, int melee) {
     if (!(melee ? fme_player_melee_no_scale : fme_player_ranged_no_scale)) return 0;
     return ptr_ok(attacker) && attacker == player();
+}
+
+double fme_agility_move_speed(uint32_t av_owner, double mult) {
+    if (!fme_agi_move_speed || !ptr_ok(av_owner) || !fx || !fx->call_this) return mult;
+    uint32_t pc = rds32(0x11dea3c);
+    int is_player = ptr_ok(pc) && av_owner == pc + 0xa4u;
+    if (!(is_player ? fme_agi_move_player : fme_agi_move_npcs)) return mult;
+    uint32_t av = 5;
+    fx->call_this(0x66ef50, av_owner, 1, &av);
+    double agi = fpop(&(FMECall){.cpu = rt_cpu()});
+    return mult * (1.0 + (agi - 5.0) * fme_agi_move_mult);
+}
+
+int fme_hidden_frags_valid(uint32_t weap) {
+    if (!fme_hidden_frags || !ptr_ok(weap)) return 0;
+    if (rds32(weap + 8) & 0x400u) return 0;
+    uint32_t proj = rds32(weap + 0x118);
+    return ptr_ok(proj) && (rds16(proj + 0x60) & 2u) != 0;
+}
+
+void fme_npc_fall_sound_flags(uint32_t actor, uint32_t esp) {
+    if (!fme_npc_limb_fall_dmg || !ptr_ok(actor) || actor == rds32(0x11dea3c) || !ptr_ok(esp + 8)) return;
+    uint32_t flags = rds32(esp + 8);
+    flags = (flags & ~1u) | 2u;
+    wrs32(esp + 8, flags);
+}
+
+int fme_hide_xp_in_combat(void) {
+    if (!fme_no_xp_in_combat) return 0;
+    uint32_t pc = rds32(0x11dea3c);
+    uint32_t ms = rds32(0x11f63a8);
+    if (ptr_ok(pc) && rds8(pc + 0xdf0) && !rds8(pc + 0xdf1)) {
+        fme_last_combat_xp_ms = ms;
+        return 1;
+    }
+    return fme_last_combat_xp_ms && (uint32_t)(ms - fme_last_combat_xp_ms) < fme_combat_xp_delay_ms;
+}
+
+int fme_no_disarm_companion(uint32_t actor) {
+    return fme_no_disarm_companions && ptr_ok(actor) && rds8(actor + 0x18d) != 0;
+}
+
+int fme_companion_weapon_broke(uint32_t actor) {
+    if (!fme_no_disarm_companion(actor) || !fx) return 0;
+    uint32_t cc = 0;
+    uint32_t vt = rds32(actor);
+    uint32_t cc_fn = ptr_ok(vt) ? rds32(vt + 0x428) : 0;
+    if (cc_fn && fx->call_this) cc = fx->call_this(cc_fn, actor, 0, NULL);
+    if (!cc) {
+        uint32_t proc = rds32(actor + 0x68);
+        uint32_t pvt = ptr_ok(proc) ? rds32(proc) : 0;
+        uint32_t getpkg = ptr_ok(pvt) ? rds32(pvt + 0x22c) : 0;
+        uint32_t pkg = 0;
+        if (rds8(actor + 0x104) && ptr_ok(proc) && getpkg && fx->call_this)
+            pkg = fx->call_this(getpkg, proc, 0, NULL);
+        if (ptr_ok(pkg) && rds32(pkg + 0x20) == 0x12) cc = pkg;
+    }
+    if (cc && fx->call_this) fx->call_this(0x97f6d0, cc, 1, (uint32_t[]){0});
+    if (fx->call) fx->call(0x8d5cb0, 2, (uint32_t[]){actor, 8});
+    uint32_t weapon = 0;
+    uint32_t proc = rds32(actor + 0x68);
+    uint32_t pvt = ptr_ok(proc) ? rds32(proc) : 0;
+    uint32_t getwi = ptr_ok(pvt) ? rds32(pvt + 0x148) : 0;
+    if (getwi && fx->call_this) {
+        uint32_t wi = fx->call_this(getwi, proc, 0, NULL);
+        if (ptr_ok(wi)) weapon = rds32(wi + 8);
+    }
+    if (!weapon && fx->call_this) weapon = fme_equipped_object(actor, 5);
+    if (weapon && fx->call_this)
+        fx->call_this(0x88c790, actor, 6, (uint32_t[]){weapon, 1, 0, 1, 0, 1});
+    return 1;
+}
+
+void fme_skip_skill_menu(uint32_t menu) {
+    if (!fme_skip_skill_menu_opt || !ptr_ok(menu) || !fx || !fx->call_this) return;
+    if (rds32(menu + 0x5c) != 0 || !rds32(menu + 0xc4)) return;
+    uint32_t vt = rds32(menu);
+    uint32_t fn = ptr_ok(vt) ? rds32(vt + 0x0c) : 0;
+    if (fn) fx->call_this(fn, menu, 2, (uint32_t[]){7, 0});
 }
 
 int fme_vats_skip_friendly(uint32_t actor) {
@@ -7970,6 +8312,150 @@ int fme_jip_skip_missile_flag(uint32_t missile, uint32_t set) {
     if (!fme_jip_proj_impact_dmg || !ptr_ok(missile)) return 0;
     uint32_t base = rds32(missile + 0x20);
     return !(set & 0xff) || !ptr_ok(base) || !(rds8(base + 0x61) & 1);
+}
+
+// Track only bodies changed by this fix. Re-resolve the door by ID on each
+// frame and walk its current scene graph before touching any body again.
+typedef struct {
+    uint32_t id, root, bodies[64];
+    unsigned count;
+    double until;
+} ItrDoor;
+static ItrDoor itr_doors[16];
+static unsigned itr_door_count;
+
+static uint32_t itr_door_root(uint32_t ref) {
+    if (!ptr_ok(ref)) return 0;
+    uint32_t base = rds32(ref + 0x20), data = rds32(ref + 0x64);
+    return ptr_ok(base) && FORM_TYPE(base) == 28 && ptr_ok(data) ? rds32(data + 0x14) : 0;
+}
+
+static void itr_door_collision(ItrDoor *door, uint32_t obj, unsigned depth, int restore) {
+    if (!ptr_ok(obj) || depth >= 32) return;
+    uint32_t col = rds32(obj + 0x1c);
+    uint32_t body = ptr_ok(col) ? rds32(col + 0x10) : 0;
+    uint32_t hk = ptr_ok(body) ? rds32(body + 8) : 0;
+    if (ptr_ok(hk)) {
+        uint8_t flags = rds8(hk + 0x2d);
+        unsigned i = 0;
+        while (i < door->count && door->bodies[i] != hk) i++;
+        int tracked = i < door->count;
+        uint32_t vt = rds32(body), refresh = ptr_ok(vt) ? rds32(vt + 0xc4) : 0;
+        if (refresh && (restore ? tracked && (flags & 0x40) :
+                        !(flags & 0x40) && (tracked || door->count < sizeof door->bodies / sizeof *door->bodies))) {
+            if (!tracked) door->bodies[door->count++] = hk;
+            wrs8(hk + 0x2d, restore ? flags & ~0x40 : flags | 0x40);
+            fx->call_this(refresh, body, 0, NULL);
+        }
+    }
+    uint32_t vt = rds32(obj), as_node = ptr_ok(vt) ? rds32(vt + 0xc) : 0;
+    if (!as_node || !fx->call_this(as_node, obj, 0, NULL)) return;
+    uint32_t children = rds32(obj + 0xa0);
+    unsigned n = rds16(obj + 0xa6);
+    if (ptr_ok(children))
+        for (unsigned i = 0; i < n; i++)
+            itr_door_collision(door, rds32(children + i * 4), depth + 1, restore);
+}
+
+static int itr_door_moving(uint32_t ref) {
+    uint32_t state = fx->call(0x47b250, 1, &ref);
+    return state == 2 || state == 4;
+}
+
+void fme_itr_door_open(uint32_t ref) {
+    if (!fme_itr_door_pinch || !fx || !fx->call || !fx->call_this || !fx->lookup_form ||
+        itr_door_count == sizeof itr_doors / sizeof *itr_doors) return;
+    uint32_t root = itr_door_root(ref), pc = player();
+    if (!ptr_ok(root) || !ptr_ok(pc) || !rds32(pc + 0x40) || rds32(pc + 0x40) != rds32(ref + 0x40)) return;
+    float dx = rdsf(pc + 0x30) - rdsf(ref + 0x30), dy = rdsf(pc + 0x34) - rdsf(ref + 0x34);
+    if (dx * dx + dy * dy > (float)itr_door_distance * itr_door_distance) return;
+    uint32_t id = FORM_ID(ref);
+    if (!id) return;
+    for (unsigned i = 0; i < itr_door_count; i++) if (itr_doors[i].id == id) return;
+    if (fx->call_this(0x568e50, ref, 0, NULL) ||
+        (fx->call_this(0x518080, rds32(ref + 0x20), 0, NULL) & 0xff) || !itr_door_moving(ref)) return;
+    ItrDoor *door = &itr_doors[itr_door_count++];
+    *door = (ItrDoor){.id = id, .root = root, .until = now_s() + itr_door_timeout / 1000.0};
+    itr_door_collision(door, root, 0, 0);
+}
+
+static void itr_door_update(int reset) {
+    if (!itr_door_count) return;
+    double now = now_s();
+    for (unsigned i = 0; i < itr_door_count;) {
+        ItrDoor *door = &itr_doors[i];
+        uint32_t ref = fx->lookup_form(door->id);
+        if (itr_door_root(ref) == door->root) {
+            int restore = reset || !fme_itr_door_pinch || now >= door->until || !itr_door_moving(ref);
+            itr_door_collision(door, door->root, 0, restore);
+            if (!restore) {
+                i++;
+                continue;
+            }
+        }
+        *door = itr_doors[--itr_door_count];
+    }
+}
+
+int fme_itr_owned_lock(uint32_t ref) {
+    if (!fme_itr_lockpick_karma || !ptr_ok(ref) || !fx || !fx->call_this) return 0;
+    uint32_t pc = player();
+    return ptr_ok(pc) && (fx->call_this(0x5785e0, ref, 2, (uint32_t[]){pc, 1}) & 0xff);
+}
+
+// Only tighten a successful IsAnOwner result for doors without an explicit
+// owner. The package must respect the loaded cell's NPC or faction owner.
+int fme_itr_foreign_door(uint32_t door, uint32_t actor) {
+    if (!fme_itr_door_ownership || !ptr_ok(door) || !ptr_ok(actor) || !fx || !fx->call_this) return 0;
+    if (fx->call_this(0x567790, door, 0, NULL)) return 0;
+    uint32_t cell = rds32(door + 0x40);
+    if (!ptr_ok(cell) || rds8(cell + 0x26) < 5) return 0;
+    uint32_t extra = fx->call_this(0x410220, cell + 0x28, 1, (uint32_t[]){0x21});
+    uint32_t owner = ptr_ok(extra) ? rds32(extra + 0xc) : 0, base = rds32(actor + 0x20);
+    if (!ptr_ok(owner) || !ptr_ok(base)) return 0;
+    if (rds8(owner + 4) != 8) return FORM_ID(base) != FORM_ID(owner);
+    uint32_t node = base + 0x5c;
+    for (unsigned i = 0; ptr_ok(node) && i < 1024; i++, node = rds32(node + 4)) {
+        uint32_t rank = rds32(node);
+        if (!ptr_ok(rank)) break;
+        if (rds32(rank) == owner) return 0;
+    }
+    return 1;
+}
+
+static int itr_save_title(const char *file, const char *title, char *out, size_t size) {
+    if (!file || !*file || !title || !*title || strpbrk(file, "/\\:") || strlen(file) > 255) return 0;
+    char win[400], path[1024], label[40];
+    size_t len = strlen(file);
+    snprintf(win, sizeof win, "C:\\Users\\Player\\Documents\\My Games\\FalloutNV\\Saves\\%s%s",
+             file, len >= 4 && !strcasecmp(file + len - 4, ".fos") ? "" : ".fos");
+    rt_host_path(win, path, sizeof path);
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) return 0;
+    if (st.st_size >= 1048576) snprintf(label, sizeof label, "%.1f MB", st.st_size / 1048576.0);
+    else if (st.st_size >= 1024) snprintf(label, sizeof label, "%.1f KB", st.st_size / 1024.0);
+    else snprintf(label, sizeof label, "%lld B", (long long)st.st_size);
+    int n = snprintf(out, size, "%s - %s", title, label);
+    return n > 0 && (size_t)n < size;
+}
+
+void fme_itr_save_label(uint32_t tile, uint32_t save) {
+    if (!fme_itr_save_size || !ptr_ok(tile) || !ptr_ok(save) || !fx || !fx->call_this) return;
+    uint32_t file = rds32(save), title = rds32(save + 0x14);
+    char text[512];
+    if (!ptr_ok(file) || !ptr_ok(title) || !itr_save_title(gp(file), gp(title), text, sizeof text)) return;
+    uint32_t value = gstrdup(text);
+    if (value) {
+        fx->call_this(0xa01350, tile, 3, (uint32_t[]){0x1005, value, 1});
+        gfree(value);
+    }
+}
+
+void fme_itr_post_load(void) {
+    if (!fme_itr_music_reset || !fx || !fx->call) return;
+    fx->call(0x8304a0, 0, NULL);
+    fx->call(0x8304c0, 0, NULL);
+    fx->call(0x830660, 0, NULL);
 }
 
 int fme_itr_skip_kill_xp(uint32_t target) {
@@ -9170,6 +9656,9 @@ static void jg_patches_init(void) {
     // The VNV plugin defaults 3, 4 and 5 to true when a preset omits them.
     memset(jg_patch, 0, sizeof jg_patch);
     jg_patch[1] = jg_patch[8] = 1;
+    fme_jg_load_interval = fme_jg_add_messages = jg_no_pain = jg_death_voice = 0;
+    jg_previous_distance = 0;
+    jg_chem_duration = 0;
     if (!data_file_exists("NVSE/Plugins/JohnnyGuitar.ini")) {
         fme_jg_no_muzzle_cooldown = jg_patch[6] != 0;
         return;
@@ -9181,8 +9670,79 @@ static void jg_patches_init(void) {
     jg_patch[6] = tweak_number(jg, "MAIN", "bNoMuzzleFlashCooldown", 0) != 0;
     jg_patch[7] = tweak_number(jg, "MAIN", "bReset3rdPersonCamera", 0) != 0;
     jg_patch[8] = tweak_number(jg, "MAIN", "bJIPFixes", 1) != 0;
+    jg_chem_duration = jg_patch[8] && tweak_number(jg, "JIP", "bFixPositiveChemDuration", 1);
+    int fps = tweak_number(jg, "MAIN", "iFPSLimitLoadScreen", 0);
+    if (fps > 0) fme_jg_load_interval = fps > 1000 ? 1 : (1000 + fps / 2) / fps;
+    jg_no_pain = tweak_number(jg, "MAIN", "bRemovePlayerPainExpression", 0) != 0;
+    jg_death_voice = tweak_number(jg, "MAIN", "bFixDeathVoicelines", 0) != 0;
+    jg_death_seconds = tweak_number(jg, "DeathResponses", "iDeathSoundMAXTimer", 10);
+    fme_jg_add_messages = tweak_number(jg, "MAIN", "bMultipleAddItemMessages", 0) != 0;
     fme_jg_no_muzzle_cooldown = jg_patch[6] != 0;
 }
+// Limit Modify Positive Chem Duration to medicine types 10 and 11.
+// Leave the original effect hostility check and its null handling intact.
+int fme_jip_skip_chem(uint32_t item, uint32_t effect) {
+    if (!jg_chem_duration || !ptr_ok(item) || !ptr_ok(effect)) return 0;
+    uint8_t type = rds8(item + 0xa0);
+    return type != 10 && type != 11;
+}
+
+int fme_jg_flee(uint32_t panic) {
+    return !jg_patch[3] || !panic;
+}
+
+// Leave the last chunk to the original virtual call and preserve the other
+// four arguments, including the extra data list.
+void fme_jg_split_drop(uint32_t actor, uint32_t stack) {
+    if (!jg_patch[4] || !ptr_ok(actor) || !fx || !fx->call_this) return;
+    int32_t count = (int32_t)rds32(stack + 8);
+    if (count <= 10000) return;
+    uint32_t args[] = {rds32(stack), rds32(stack + 4), 10000, rds32(stack + 12), rds32(stack + 16)};
+    do {
+        fx->call_this(0x954610, actor, 5, args);
+        count -= 10000;
+    } while (count > 10000);
+    wrs32(stack + 8, (uint32_t)count);
+}
+
+int fme_jg_fix_angle(void) {
+    return jg_patch[5];
+}
+
+int fme_jg_no_pain(uint32_t actor) {
+    return jg_no_pain && ptr_ok(actor) && actor == player();
+}
+
+double fme_jg_death_timer(uint32_t actor, uint32_t topic, double original) {
+    if (!jg_death_voice || !ptr_ok(actor) || !ptr_ok(topic) || !fx || !fx->call_this) return original;
+    uint32_t type = rds32(topic + 0x108);
+    if (type == 1 || type == 2) {
+        uint32_t vt = rds32(actor);
+        uint32_t fn = ptr_ok(vt) ? rds32(vt + 0x27c) : 0;
+        uint32_t voice = fn ? fx->call_this(fn, actor, 0, NULL) : 0;
+        if (ptr_ok(voice) && rds32(voice + 0xb0) != topic && rds32(voice + 0x94) == topic)
+            return -1.0;
+    }
+    return rdsf(actor + 0x330) + jg_death_seconds;
+}
+
+static void reset_native_state(void) {
+    jip_time.owner = 0;
+    jg_previous_distance = 0;
+}
+
+static void jg_camera_frame(void) {
+    if (!jg_patch[7]) return;
+    uint32_t pc = player();
+    if (!ptr_ok(pc) || rds16(0x11e07b8) || rds8(pc + 0x64d)) return;
+    float limit = rdsf(0x11cd568 + 4), distance = rdsf(0x11e0b5c);
+    if (limit <= 0 || !isfinite(limit) || !isfinite(distance)) return;
+    if (distance > limit)
+        wrsf(0x11e0b5c, jg_previous_distance > 0 && jg_previous_distance <= limit ? jg_previous_distance : limit);
+    else
+        jg_previous_distance = distance;
+}
+
 static int c_get_johnny_patch(const FMECall *c, double *r) {
     ARGS(1);
     jg_patches_init();

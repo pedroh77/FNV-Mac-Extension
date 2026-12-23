@@ -4744,6 +4744,8 @@ static void game_event_from(CPU *c, uint32_t ref, uint32_t other, uint32_t mask)
 void fme_game_events_frame(void) {
     if (post_load_due) {   // the first frame after a load
         post_load_due = 0;
+        void fme_itr_post_load(void);
+        fme_itr_post_load();
         void fme_compile_sources_after_load(void);
         fme_compile_sources_after_load();   // scripts shipped as source text, put back by the load (fme_script.c)
         if (!fx) fx = fme_api();

@@ -394,3 +394,99 @@ e6cbd0 { void fme_lff_proj_persp(uint32_t, uint32_t); fme_lff_proj_persp(R_esi, 
 99a89e { int fme_itr_keep_stimpak_delay(uint32_t, uint32_t); if (fme_itr_keep_stimpak_delay(rd32(R_ebp + 4), rd32(R_ebp - 4))) goto L_99a8ad; }
 # JIP bProjImpactDmgFix: when skipping SetFlag, pop its two thiscall arguments.
 9b7e14 { int fme_jip_skip_missile_flag(uint32_t, uint32_t); if (fme_jip_skip_missile_flag(R_ecx, rd32(R_esp + 4))) { R_esp += 8; goto L_9b7e19; } }
+# itr-nvse: avoid null dereferences during cell transitions, pathing, navmesh and Havok setup.
+9736af { extern int fme_itr_detection_guard; if (fme_itr_detection_guard && !R_eax) goto L_9736f7; }
+9e57c9 { extern int fme_itr_pathing_guard; if (fme_itr_pathing_guard && !R_edx) goto L_9e5a49; }
+9de5a3 { extern int fme_itr_pathing_guard; if (fme_itr_pathing_guard && !R_eax) { R_esp += 8; goto L_9de5fb; } }
+68f32a { extern int fme_itr_navmesh_guard; if (fme_itr_navmesh_guard && R_eax < 0x10000u) { R_eax = 1; goto L_68f336; } }
+576ab9 { extern int fme_itr_havok_guard; if (fme_itr_havok_guard && !R_eax) goto L_576ad5; }
+576acb { extern int fme_itr_havok_guard; if (fme_itr_havok_guard && !R_eax) goto L_576ad5; }
+# itr-nvse: lockpick karma and ownership of doors in NPC lock/unlock packages.
+78f752 { int fme_itr_owned_lock(uint32_t); if (R_eax && fme_itr_owned_lock(rd32(rd32(R_ebp - 0x148) + 0x6c))) R_eax = 0; }
+90d52d { int fme_itr_foreign_door(uint32_t, uint32_t); if ((R_eax & 255) && fme_itr_foreign_door(rd32(R_ebp + 8), rd32(R_ebp - 4))) R_eax = 0; }
+90d5e3 { int fme_itr_foreign_door(uint32_t, uint32_t); if ((R_eax & 255) && fme_itr_foreign_door(rd32(R_ebp + 8), rd32(R_ebp - 4))) R_eax = 0; }
+# itr-nvse: save/load entry title and opening door collision.
+7d6931 { void fme_itr_save_label(uint32_t, uint32_t); fme_itr_save_label(R_ecx, rd32(R_ebp + 0xc)); }
+518b45 { void fme_itr_door_open(uint32_t); fme_itr_door_open(rd32(R_ebp + 8)); }
+# JohnnyGuitar: panic test, large inventory drops, NPC shooting angle, loading screen tick.
+8f5fe7 { int fme_jg_flee(uint32_t); if ((R_eax & 255) && !fme_jg_flee(rd8(R_ebp - 0x75))) R_eax = 0; }
+780d17 { void fme_jg_split_drop(uint32_t, uint32_t); fme_jg_split_drop(R_ecx, R_esp); }
+9d13b2 { int fme_jg_fix_angle(void); if (fme_jg_fix_angle()) goto L_9d13ba; }
+78d4a8 { extern int fme_jg_load_interval; if (fme_jg_load_interval) wr32(R_ebp - 8, fme_jg_load_interval); }
+# JohnnyGuitar: health of the dying actor's voice topic and PC pain expression.
+8ec5ce { double fme_jg_death_timer(uint32_t, uint32_t, double); ST(0) = fme_jg_death_timer(rd32(R_ebp - 0x9c), rd32(R_ebp + 8), ST(0)); }
+936399 { int fme_jg_no_pain(uint32_t); if (fme_jg_no_pain(rd32(R_ebp - 0x180))) R_eax = 0; }
+936708 { int fme_jg_no_pain(uint32_t); if (fme_jg_no_pain(rd32(R_ebp - 0x180))) R_eax = 0; }
+# JohnnyGuitar: run the notification block once per added stack, including the last.
+482205 { extern int fme_jg_add_messages; if (fme_jg_add_messages && !rd32(R_ebp - 0x18)) goto L_48264d; }
+4824ba { extern int fme_jg_add_messages; if (fme_jg_add_messages) goto L_4824bf; }
+48264d { extern int fme_jg_add_messages; if (fme_jg_add_messages && rd32(R_ebp + 8) && rd32(R_ebp - 0x18)) goto L_482201; }
+# JIP LN: don't zero Script::info.dataLength after a failed execution.
+5e0fbe { int fme_opt_patch(const char *); if (fme_opt_patch("bNoFailedScriptLocks")) goto L_5e103a; }
+5e1a23 { int fme_opt_patch(const char *); if (fme_opt_patch("bNoFailedScriptLocks")) goto L_5e1a32; }
+5e1f0b { int fme_opt_patch(const char *); if (fme_opt_patch("bNoFailedScriptLocks")) goto L_5e1f1a; }
+# JIP LN: quantity shortcut callbacks take one cdecl argument.
+780b09 { int fme_jip_quantity(int); int n = fme_jip_quantity(R_esi); if (n) { R_esp -= 4; wr32(R_esp,n); goto L_780b39; } }
+75bf97 { int fme_jip_quantity(int); int n = fme_jip_quantity(R_esi); if (n) { R_esp -= 4; wr32(R_esp,n); goto L_75c038; } }
+72d8b4 { int fme_jip_quantity(int); int n = fme_jip_quantity(rd32(R_ebp - 4)); if (n) { R_esp -= 4; wr32(R_esp,n); goto L_72d909; } }
+75bf18 { int fme_opt_patch(const char *); if (fme_opt_patch("bQttSelect")) goto L_75bf7d; }
+934ac8 { int fme_jip_modulate(uint32_t); if (fme_jip_modulate(rd32(R_ebp - 0x29c))) { wr32(R_ebp - 0x248, 0x80104); goto L_934ad2; } }
+969c41 { void fme_jip_needs(uint32_t); fme_jip_needs(R_ecx); }
+867a40 { int fme_jip_clock(uint32_t, float); if (fme_jip_clock(R_ecx, rdf(R_esp + 4))) { R_esp += 8; return; } }
+# Use a separate player collision shape. Never mutate the shared NPC shape.
+c72ea3 { uint32_t fme_jip_player_shape(uint32_t, uint32_t, uint32_t); uint32_t shape = fme_jip_player_shape(R_esi, R_ebx, R_esp); if (shape) { R_esp -= 4; wr32(R_esp, shape); goto L_c72ea8; } }
+770b0e { void fme_jip_sneak(uint32_t); fme_jip_sneak(R_ecx); }
+# JIP positive chem perk adjustment controlled by JohnnyGuitar's JIP settings.
+8236fd { int fme_jip_skip_chem(uint32_t, uint32_t); if (fme_jip_skip_chem(R_eax, rd32(R_ebp + 0x10))) goto L_82379e; }
+# Stewie: leave save and delete confirmations alone.
+7d044f { int fme_instant_continue(void); if (fme_instant_continue()) goto L_7d048d; }
+7cede5 { int fme_load_selected(uint32_t); if (fme_load_selected(R_ecx)) goto L_7cefb3; }
+7d35a4 { int fme_skip_load_back(void); if (fme_skip_load_back()) goto L_7d35b0; }
+7d35ab { int fme_skip_load_back(void); if (fme_skip_load_back()) goto L_7d35b0; }
+7e6480 { extern int fme_no_name_limit; if (fme_no_name_limit) goto L_7e64a7; }
+7c063c { double fme_sleep_wait_elapsed(double); ST(0) = fme_sleep_wait_elapsed(ST(0)); }
+# Stewie: faster main menu and initial loading screen fade.
+7d592c { extern int fme_fast_title; if (fme_fast_title) goto L_7d5941; }
+7d5931 { extern int fme_fast_title; if (fme_fast_title) goto L_7d59b3; }
+7d5911 { extern int fme_fast_title; if (fme_fast_title && !(fme_fast_title & 2)) wr32(R_esp,0x3f000000); }
+78a098 { extern int fme_fast_title; if ((fme_fast_title & 2) && rd8(0x11a0294)) R_eax -= 2950; }
+78a138 { extern int fme_fast_title; if (fme_fast_title & 2) goto L_789b66; }
+# Stewie: opposite direction held cancels input on each movement axis.
+941bbd { extern int fme_cancel_opposites; if (fme_cancel_opposites) { wr32(R_esp,1); wr32(R_esp + 4,0); } }
+941bc7 { extern int fme_cancel_opposites; if (fme_cancel_opposites && R_eax) goto L_941c10; }
+941c14 { extern int fme_cancel_opposites; if (fme_cancel_opposites) { wr32(R_esp,0); wr32(R_esp + 4,0); } }
+941c1e { extern int fme_cancel_opposites; if (fme_cancel_opposites && R_eax) goto L_941c66; }
+941c6a { extern int fme_cancel_opposites; if (fme_cancel_opposites) { wr32(R_esp,3); wr32(R_esp + 4,0); } }
+941c74 { extern int fme_cancel_opposites; if (fme_cancel_opposites && R_eax) goto L_941cbc; }
+941cc0 { extern int fme_cancel_opposites; if (fme_cancel_opposites) { wr32(R_esp,2); wr32(R_esp + 4,0); } }
+941cca { extern int fme_cancel_opposites; if (fme_cancel_opposites && R_eax) goto L_941d13; }
+# Recalculate the zone's scaled level without modifying its saved level.
+567e3e { int fme_scaled_zone_level(uint32_t); int level = fme_scaled_zone_level(R_ecx); if (level >= 0) { R_eax = level; goto L_567e43; } }
+# Stewie: remove downloads button and companion map distance.
+7cca43 { extern int fme_remove_downloads; if (fme_remove_downloads) goto L_7ccaad; }
+79ecd2 { extern int fme_no_min_companion_dist; if (fme_no_min_companion_dist) goto L_79ed02; }
+# Stewie: strength affects all throwables and agility affects reload jams.
+9bce85 { extern int fme_strength_all_throwables; if (fme_strength_all_throwables && R_eax >= 10 && R_eax <= 12) R_eax = 13; }
+491c19 { extern int fme_reload_jams_agility; if (fme_reload_jams_agility && (int32_t)rd32(R_ebp - 0x34) <= 0xde) goto L_491c22; }
+5f2d27 { extern int fme_reload_jams_agility; if (fme_reload_jams_agility && (int32_t)R_eax <= 0xde) goto L_5f2d2e; }
+5f30ef { extern int fme_reload_jams_agility; if (fme_reload_jams_agility && (int32_t)R_eax <= 0xde) goto L_5f30f6; }
+# Stewie: agility scales movement speed.
+647f2e { double fme_agility_move_speed(uint32_t, double); ST(0) = fme_agility_move_speed(rd32(R_esp), ST(0)); }
+647f76 { double fme_agility_move_speed(uint32_t, double); ST(0) = fme_agility_move_speed(rd32(R_esp), ST(0)); }
+885b8d { double fme_agility_move_speed(uint32_t, double); ST(0) = fme_agility_move_speed(rd32(R_esp), ST(0)); }
+# Stewie: hidden fragments fix.
+891488 { int fme_hidden_frags_valid(uint32_t); if (!(R_eax & 0xff) && fme_hidden_frags_valid(rd32(R_ebp - 0x14))) R_eax = 1; }
+89175e { int fme_hidden_frags_valid(uint32_t); if ((R_eax & 0xff) && fme_hidden_frags_valid(rd32(R_ebp - 0x14))) R_eax = 0; }
+# Stewie: NPC limb fall damage and sound flags.
+8a64a5 { extern int fme_npc_limb_fall_dmg; if (fme_npc_limb_fall_dmg) goto L_8a64b0; }
+8a64ec { void fme_npc_fall_sound_flags(uint32_t, uint32_t); fme_npc_fall_sound_flags(rd32(R_ebp - 0x54), R_esp); }
+8a652d { void fme_npc_fall_sound_flags(uint32_t, uint32_t); fme_npc_fall_sound_flags(rd32(R_ebp - 0x54), R_esp); }
+# Stewie: no XP bar in combat.
+77c7c0 { int fme_hide_xp_in_combat(void); if (fme_hide_xp_in_combat()) goto L_77cdde; }
+# Stewie: no disarm companions.
+89bc72 { int fme_no_disarm_companion(uint32_t); if (fme_no_disarm_companion(R_ecx)) goto L_89bc77; }
+89bfaa { int fme_no_disarm_companion(uint32_t); if (fme_no_disarm_companion(R_ecx)) goto L_89bfaf; }
+8daee0 { int fme_no_disarm_companion(uint32_t); if (fme_no_disarm_companion(R_ecx)) goto L_8daee5; }
+89195e { int fme_companion_weapon_broke(uint32_t); if ((R_eax & 0xff) && fme_companion_weapon_broke(rd32(R_ebp - 0x70))) R_eax = 0; }
+# Stewie: skip skill menu if no points to assign.
+7850e2 { void fme_skip_skill_menu(uint32_t); fme_skip_skill_menu(rd32(0x11d9fdc)); }

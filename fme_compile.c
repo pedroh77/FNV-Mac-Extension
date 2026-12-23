@@ -26,6 +26,7 @@ const FMEInterface *fme_api(void);
 uint32_t fme_component(uint32_t form, const char *cls);   // fme_nvse_forms.c
 uint32_t fme_edid_find(const char *edid);                 // fme_script.c
 int fme_nvse_kind(uint16_t op);                           // fme_nvse.c
+extern int fme_game_mapped;                               // fme.c: set once the game's memory exists
 static const FMEInterface *fx;
 int fme_source_compile;   // a source script is being compiled (fme_script.c)
 
@@ -300,6 +301,7 @@ static uint32_t form_by_name(const char *w) {
         if (id) return fx->lookup_form(id);
     }
     // Fall back to the engine's own EditorID table (handles built-in forms like UMON and BobbyPin).
+    if (!fme_game_mapped) return 0;
     uint32_t g = gstrdup(w);
     uint32_t f = 0;
     if (g) {
@@ -406,6 +408,7 @@ static void number(P *x, Buf *o, double n, int is_int) {
     }
 }
 static void args_expr(P *x, Buf *o, int operands, int max);
+static void args_map(P *x, Buf *o, int max);
 static void number(P *x, Buf *o, double n, int is_int);
 static int operand_starts(P *x);
 // one argument in the game's own parameter format, from a plain word, number or string: a form 'r' + its reference
@@ -626,8 +629,12 @@ static void command(P *x, Buf *o, const CmdQ *q, uint16_t refidx, int dotted, in
         args_expr(x, &a, 1, 20);
     } else if (q->kind == 3 && q->op == 0x1542)
         args_expr(x, &a, 0, 1);   // testexpr: one whole expression
+    else if (q->kind == 1 && q->op == 0x153a)
+        args_expr(x, &a, 0, 1);   // eval: one whole expression
+    else if (q->kind == 1 && q->op == 0x1568)
+        args_map(x, &a, 20);      // ar_Map: key::value pairs
     else if (q->kind == 1)
-        args_expr(x, &a, 0, 20);   // NVSE's own: each argument a whole expression (ar_Size a == 3 is ar_Size (a == 3))
+        args_expr(x, &a, 1, 20);   // NVSE's own: each argument an operand (ar_Size a == 3 is (ar_Size a) == 3)
     else
         vanilla_args(x, &a, q, operands);
     put8(x, o, dotted ? 'x' : 'X');
@@ -639,6 +646,7 @@ static void command(P *x, Buf *o, const CmdQ *q, uint16_t refidx, int dotted, in
 }
 // a name: a variable, a command, a form; with what follows it (.var, .command)
 static void name(P *x, Buf *o, const char *w, int operands) {
+    (void)operands;
     VarQ v;
     CmdQ q;
     if (find_local(x, w, &v)) {
@@ -903,9 +911,9 @@ static void expression(P *x, Buf *o, int minprec) {
 static void args_expr(P *x, Buf *o, int operands, int max) {
     Buf all;
     all.n = 0;
-    int n = 0;
+    int n = 0, after_comma = 0;
     while (n < max && !x->err && (operand_starts(x) ||
-           (!n && !operands && peek(x).k == K_OP && ops[peek(x).op].op == 15))) {
+           (((!n && !operands) || after_comma) && peek(x).k == K_OP && ops[peek(x).op].op == 15))) {
         Buf e;
         e.n = 0;
         expression(x, &e, operands ? 25 : 0);
@@ -913,7 +921,38 @@ static void args_expr(P *x, Buf *o, int operands, int max) {
         put(x, &all, e.b, e.n);
         n++;
         Tok t = peek(x);
-        if (t.k == K_OP && ops[t.op].op == 99) next(x);
+        if (t.k == K_OP && ops[t.op].op == 99) {
+            next(x);
+            after_comma = 1;
+        } else
+            after_comma = 0;
+    }
+    put8(x, o, (uint8_t)n);
+    put(x, o, all.b, all.n);
+}
+static void args_map(P *x, Buf *o, int max) {
+    Buf all;
+    all.n = 0;
+    int n = 0, after_comma = 0;
+    while (n < max && !x->err && (operand_starts(x) ||
+           (after_comma && peek(x).k == K_OP && ops[peek(x).op].op == 15))) {
+        Buf e;
+        e.n = 0;
+        expression(x, &e, 25);
+        if (peek(x).k == K_OP && ops[peek(x).op].op == 36) {
+            next(x);
+            expression(x, &e, 25);
+            put8(x, &e, 36);
+        }
+        put16(x, &all, (uint16_t)(e.n + 2));
+        put(x, &all, e.b, e.n);
+        n++;
+        Tok t = peek(x);
+        if (t.k == K_OP && ops[t.op].op == 99) {
+            next(x);
+            after_comma = 1;
+        } else
+            after_comma = 0;
     }
     put8(x, o, (uint8_t)n);
     put(x, o, all.b, all.n);
@@ -1063,6 +1102,7 @@ static int compile_line(uint32_t lb, uint32_t sb, uint16_t op, int expr_cmd) {
     }
     return 1;
 }
+int fme_compile_line_for_test(uint32_t lb, uint32_t sb, uint16_t op, int expr_cmd) { if (!fx) fx = fme_api(); return compile_line(lb, sb, op, expr_cmd); }
 static void parse_tramp(CPU *c, uintptr_t ctx) {   // cdecl (parameter count, parameters, line buffer, script buffer)
     if (!fx) fx = fme_api();
     int expr_cmd = (ctx >> 16) & 1;
