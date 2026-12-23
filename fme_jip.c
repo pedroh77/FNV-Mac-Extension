@@ -30,6 +30,8 @@ double fme_call_script(uint32_t id, const double *args, int n, uint32_t this_obj
 int fme_list_add_array(const FMECall *c, double *r);                                 // fme_expr.c
 void fnv_input_control(int key, int what, int on);
 int rt_dinput_key_down(int dik);
+void input_mouse_buttons(uint8_t out[8]);   // host input state: [0] left, [1] right
+static void (*fme_mouse_buttons)(uint8_t out[8]) = input_mouse_buttons;
 uint32_t fme_str_new(const char *s, uint8_t mod);
 int fme_command_entry(uint16_t op, uint32_t *params, uint32_t *exec);
 static const FMEInterface *fx;
@@ -3954,6 +3956,10 @@ static int fme_player_melee_no_scale, fme_player_ranged_no_scale;
 int fme_itr_kill_actor_xp_fix, fme_itr_los_crash_fix, fme_itr_slowmo_physics_fix;
 int fme_itr_vats_projectile_fix, fme_itr_armor_dtdr_fix, fme_itr_combat_item_timer_fix;
 static uint32_t fme_last_combat_xp_ms;
+// Phase 4 batch 2 session state (set by the hooks / handlers below; cleared on every load).
+static uint32_t fme_recent_combat_ms;
+static int fme_breath_underwater;
+static int fme_vats_menu_pressed, fme_vats_controller_lt;
 static int itr_door_distance = 140, itr_door_timeout = 8000;
 int fme_itr_save_size, fme_itr_lockpick_karma, fme_itr_door_pinch;
 int fme_itr_door_ownership, fme_itr_music_reset, fme_itr_detection_guard;
@@ -6438,6 +6444,10 @@ static void vnv_reset(void) {
     nlater = 0;
     emittance_weather = 0;
     fme_last_combat_xp_ms = 0;
+    fme_recent_combat_ms = 0;
+    fme_breath_underwater = 0;
+    fme_vats_menu_pressed = 0;
+    fme_vats_controller_lt = 0;
     pthread_mutex_lock(&vmu);
     npending = 0;
     for (int k = 0; k < V_EVENT_COUNT; k++) {
@@ -7741,6 +7751,12 @@ static int fme_no_xp_in_combat;
 static uint32_t fme_combat_xp_delay_ms;
 static int fme_no_disarm_companions;
 static int fme_skip_skill_menu_opt;
+// Phase 4 batch 2 Stewie options ([Tweaks], default off) and their sub-section values.
+int fme_partial_reloads, fme_run_slower_water, fme_slow_breath, fme_lightstep_companions;
+int fme_reload_no_ammo_swap, fme_vats_exit_key, fme_delay_levelup, fme_delay_reputation;
+int fme_keep_stuck_proj, fme_pa_no_screen_blood, fme_armor_no_blood_decals;
+int fme_vats_exit_instant, fme_breath_meter_out;
+static double fme_breath_regain_rate = 0.20, fme_wading_mult = 0.4;
 static int instant_continue, skip_load_confirmation, load_main_only, unlocked_zones;
 static int wait_real_time;
 static double wait_seconds;
@@ -7928,6 +7944,22 @@ void fme_load_native_fixes(void) {
     fme_combat_xp_delay_ms = combat_xp_delay > 0 ? (uint32_t)combat_xp_delay : 0;
     fme_no_disarm_companions = OPTION("bNoDisarmCompanions");
     fme_skip_skill_menu_opt = OPTION("bSkipSkillMenuIfNoPointsToAssign");
+    fme_partial_reloads = OPTION("bPartialReloads");
+    fme_run_slower_water = OPTION("bRunSlowerInWater");
+    fme_slow_breath = OPTION("bSlowBreathRegen");
+    fme_lightstep_companions = OPTION("bLightStepAffectsCompanions");
+    fme_reload_no_ammo_swap = OPTION("bReloadingWithNoAmmoSwapsAmmoTypes");
+    fme_vats_exit_key = OPTION("bVatsExitKey");
+    fme_delay_levelup = OPTION("bDelayPostCombatLevelUp");
+    fme_delay_reputation = OPTION("bDelayPostCombatReputationPopup");
+    fme_keep_stuck_proj = OPTION("bNoDespawnVisibleStuckProjectiles");
+    fme_pa_no_screen_blood = OPTION("bPowerArmorPreventsScreenBlood");
+    fme_armor_no_blood_decals = OPTION("bArmorPreventsBloodDecals");
+    fme_vats_exit_instant = tweak_number(stewie_path, "VATS Exit Key", "bInstantEnd", 1) != 0;
+    double wading = tweak_number(stewie_path, "Water Scales Movement Speed", "bWadingMovementMult", 0.4);
+    fme_wading_mult = tweak_number(stewie_path, "Water Scales Movement Speed", "fWadingMovementMult", wading);
+    fme_breath_regain_rate = tweak_number(stewie_path, "Water Breath", "fBreathRegainRate", 0.20);
+    fme_breath_meter_out = tweak_number(stewie_path, "Water Breath", "bShowBreathMeterOutOfWater", 1) != 0;
 #undef OPTION
     // Existing Wabbajack profiles omit native-only archives. Recognize the
     // Base plugin combination, with per-feature overrides in Data/Config.
@@ -8053,12 +8085,24 @@ void fme_load_native_fixes(void) {
         if (fme_remove_downloads || fme_no_min_companion_dist || fme_strength_all_throwables ||
             fme_reload_jams_agility || fme_agi_move_speed || fme_hidden_frags ||
             fme_npc_limb_fall_dmg || fme_no_xp_in_combat || fme_no_disarm_companions ||
-            fme_skip_skill_menu_opt)
-            fx->log("native stewie: removeDownloads=%d, noMinCompanionDist=%d, strengthAllThrowables=%d, reloadJamsAgility=%d, agilityMoveSpeed=%d (%d/%d, %.3f), hiddenFrags=%d, npcLimbFallDamage=%d, noXPBarInCombat=%d (delay=%u), noDisarmCompanions=%d, skipSkillMenu=%d",
+            fme_skip_skill_menu_opt || fme_partial_reloads || fme_run_slower_water || fme_slow_breath ||
+            fme_lightstep_companions || fme_reload_no_ammo_swap || fme_vats_exit_key ||
+            fme_delay_levelup || fme_delay_reputation || fme_keep_stuck_proj ||
+            fme_pa_no_screen_blood || fme_armor_no_blood_decals)
+            fx->log("native stewie: removeDownloads=%d, noMinCompanionDist=%d, strengthAllThrowables=%d, reloadJamsAgility=%d, agilityMoveSpeed=%d (%d/%d, %.3f), hiddenFrags=%d, npcLimbFallDamage=%d, noXPBarInCombat=%d (delay=%u), noDisarmCompanions=%d, skipSkillMenu=%d, partialReloads=%d, slowerInWater=%d (mult=%.4f), slowBreath=%d (rate=%.3f, meter=%d), lightStepCompanions=%d, reloadSwapAmmo=%d, vatsExitKey=%d (instant=%d), delayLevelUp=%d, delayReputation=%d, keepStuckProjectiles=%d, powerArmorScreenBlood=%d, armorBloodDecals=%d",
                     fme_remove_downloads, fme_no_min_companion_dist, fme_strength_all_throwables,
                     fme_reload_jams_agility, fme_agi_move_speed, fme_agi_move_player, fme_agi_move_npcs,
                     fme_agi_move_mult, fme_hidden_frags, fme_npc_limb_fall_dmg, fme_no_xp_in_combat,
-                    fme_combat_xp_delay_ms, fme_no_disarm_companions, fme_skip_skill_menu_opt);
+                    fme_combat_xp_delay_ms, fme_no_disarm_companions, fme_skip_skill_menu_opt,
+                    fme_partial_reloads, fme_run_slower_water, fme_wading_mult, fme_slow_breath,
+                    fme_breath_regain_rate, fme_breath_meter_out, fme_lightstep_companions,
+                    fme_reload_no_ammo_swap, fme_vats_exit_key, fme_vats_exit_instant,
+                    fme_delay_levelup, fme_delay_reputation, fme_keep_stuck_proj,
+                    fme_pa_no_screen_blood, fme_armor_no_blood_decals);
+        if (fme_partial_reloads)
+            fx->log("native stewie blocked: bPartialReloads needs AnimSequenceMultipleEx vtable/method "
+                    "overrides (0x4906F2 allocation path, 0x48F450 GetSequenceByIndex, PartialReloads class "
+                    "layout) that cannot be expressed as declarative hooks.txt sites; not implemented");
     }
 }
 
@@ -8200,6 +8244,329 @@ void fme_skip_skill_menu(uint32_t menu) {
     uint32_t vt = rds32(menu);
     uint32_t fn = ptr_ok(vt) ? rds32(vt + 0x0c) : 0;
     if (fn) fx->call_this(fn, menu, 2, (uint32_t[]){7, 0});
+}
+
+// ---- Phase 4 batch 2 Stewie Tweaks -------------------------------------------------------------
+
+// One float through BGSEntryPoint::HandleEntryPoint. The 16-byte table at 0x1196ee0 says how many
+// filters the entry point receives (the actor counts as one). Pass exactly those and the value.
+static float fme_entrypoint_float(int ep, uint32_t actor, uint32_t filter1, uint32_t filter2, float value) {
+    if (!fx || !fx->call || !ptr_ok(actor) || ep < 0 || ep >= 74) return value;
+    int nf = (int)rds8(FNV_ENTRYPOINT_TABLE + 16u * (uint32_t)ep + 4) - 1;
+    if (nf < 0 || nf > 2) return value;
+    uint32_t val = gcalloc(1, 4);
+    if (!val) return value;
+    wrsf(val, value);
+    uint32_t ga[6] = {(uint32_t)ep, actor, 0, 0, 0, 0};
+    int n = 2;
+    if (nf > 0) ga[n++] = filter1;
+    if (nf > 1) ga[n++] = filter2;
+    ga[n++] = val;
+    fx->call(FNV_HANDLE_ENTRYPOINT, n, ga);
+    float out = rdsf(val);
+    gfree(val);
+    return out;
+}
+
+// bRunSlowerInWater: the 0x8899EC block. Keep actor->inWater in sync with the percentage and
+// clear the cached walk/run speeds whenever the actor was or is in water.
+void fme_water_state(uint32_t actor, uint32_t in_water) {
+    if (!ptr_ok(actor)) return;
+    uint32_t was = rds8(actor + 0x14c);
+    uint32_t now = in_water != 0;
+    wrs8(actor + 0x14c, (uint8_t)now);
+    if (was | now) {
+        uint32_t process = rds32(actor + 0x68);
+        uint32_t data = ptr_ok(process) ? rds32(process + 0x2c) : 0;
+        if (ptr_ok(data)) wrs32(data + 0x44, rds32(data + 0x44) & 0xffffcfffu);
+    }
+}
+
+// The 0x647EE0 tail of CalculateMovementSpeed: the reference loads moveSpeed (0 if not positive),
+// then, when the actor wades in water and is not swimming/TCL, scales it by
+// (1 - depth / 0.7 * fWadingMovementMult). The deep-water test returns its float on the x87 stack.
+double fme_water_move_speed(uint32_t av_owner, double move_speed) {
+    if (!fme_run_slower_water || !fx || !fx->call_this) return move_speed;
+    if (!(move_speed > 0.0)) return 0.0;
+    if (av_owner < 0xa4u) return move_speed;
+    uint32_t actor = av_owner - 0xa4u;
+    if (!ptr_ok(actor) || !rds8(actor + 0x14c) || rds8(0x11c3c0du)) return move_speed;
+    uint32_t mover = rds32(actor + 0x190);
+    if (!ptr_ok(mover)) return move_speed;
+    uint32_t vt = rds32(mover);
+    uint32_t getflags = ptr_ok(vt) ? rds32(vt + 0x20) : 0;
+    if (getflags && (fx->call_this(getflags, mover, 0, NULL) & 0x800u)) return move_speed;
+    float z = rdsf(actor + 0x38);
+    uint32_t args[2] = {fbits(z), rds32(actor + 0x40)};
+    fx->call_this(0x885560u, actor, 2, args);
+    double deep = fpop(&(FMECall){.cpu = rt_cpu()});
+    return move_speed * (1.0 - deep / 0.7 * fme_wading_mult);
+}
+
+// bSlowBreathRegen: replace the virtual SetDiveBreath call at 0x889A88. Non-players keep the
+// vanilla reset; the player recovers fBreathRegainRate of max breath per second.
+void fme_slow_breath_apply(uint32_t process, uint32_t actor, float max_breath) {
+    if (!fme_slow_breath || !ptr_ok(process) || !fx || !fx->call_this) return;
+    uint32_t vt = rds32(process);
+    uint32_t setfn = ptr_ok(vt) ? rds32(vt + 0x2fc) : 0;
+    if (!setfn) return;
+    uint32_t bits = fbits(max_breath);
+    if (actor != player()) {
+        fx->call_this(setfn, process, 1, &bits);
+        return;
+    }
+    uint32_t getfn = ptr_ok(vt) ? rds32(vt + 0x300) : 0;
+    if (!getfn) return;
+    fx->call_this(getfn, process, 0, NULL);
+    float cur = (float)fpop(&(FMECall){.cpu = rt_cpu()});
+    if (cur != max_breath) {
+        float seconds = rdsf(0x11f6394u + 0x0c);
+        float per_second = max_breath * (float)fme_breath_regain_rate;
+        cur += seconds * per_second;
+        if (cur > max_breath) cur = max_breath;
+        bits = fbits(cur);
+        fx->call_this(setfn, process, 1, &bits);
+    } else {
+        fme_breath_underwater = 0;
+    }
+}
+
+// The 0x77E5F1 breath meter decision: show under water (remembering that the player went under),
+// and also above water while the breath is still below 100% after such a dive.
+int fme_breath_show(uint32_t bp) {
+    if (rds8(bp - 0x11)) {
+        fme_breath_underwater = 1;
+        return 1;
+    }
+    if (!fme_breath_underwater) return 0;
+    return rdd(bp - 0x3c) != 1.0;
+}
+
+// bLightStepAffectsCompanions: after the engine says the mine reacts, a teammate rolls the
+// player's CalculateMineExplodeChance entry point. A failed roll sets the ignore-player flag.
+int fme_lightstep_mine(uint32_t proj, uint32_t target, uint32_t source, uint32_t faction) {
+    if (!fme_lightstep_companions || !ptr_ok(proj) || !ptr_ok(target) || !fx || !fx->call_this) return 0;
+    if (!(fx->call_this(0x9c3930u, proj, 3, (uint32_t[]){target, source, faction}) & 0xff)) return 0;
+    if (!rds8(target + 0x18d)) return 1;
+    if (rds32(proj + 0xc8) & 0x4000u) return 0;
+    float chance = fme_entrypoint_float(4, player(), rds32(proj + 0x20), 0, 100.0f);
+    uint32_t limit = 100;
+    uint32_t rng = fx->call ? fx->call(0x476c00u, 0, NULL) : 0;
+    uint32_t roll = rng && fx->call_this ? fx->call_this(0xaa5230u, rng, 1, &limit) : 0;
+    if ((float)roll >= chance) {
+        wrs32(proj + 0xc8, rds32(proj + 0xc8) | 0x4000u);
+        return 0;
+    }
+    return 1;
+}
+
+// bReloadingWithNoAmmoSwapsAmmoTypes: the HasAmmoForWeapon -> SwapAmmo branch of
+// DoSwapAmmoOrWeapon. (bStewiesControls, the last-weapon fallback, is off in both profiles.)
+static int fme_weapon_has_ammo(uint32_t actor, uint32_t weap) {
+    uint32_t ammo = rds32(weap + 0xa8);   // TESObjectWEAP::ammo (0xA4) + BGSAmmoForm::ammo (+4)
+    if (!ammo) return 1;
+    uint32_t type = 0x15;
+    uint32_t extra = fx->call_this(0x410220u, actor + 0x44, 1, &type);
+    uint32_t ic = extra ? rds32(extra + 0x0c) : 0;
+    if (!ic) return 0;
+    if (FORM_TYPE(ammo) == 85) {   // BGSListForm: the list's head is embedded at +0x18
+        for (uint32_t n = ammo + 0x18; n; n = rds32(n + 4)) {
+            uint32_t item = rds32(n);
+            if (item && (int32_t)fx->call_this(0x4c8f30u, ic, 1, &item) > 0) return 1;
+        }
+    }
+    return (int32_t)fx->call_this(0x4c8f30u, ic, 1, &ammo) > 0;
+}
+
+static int fme_weapon_is_rockit(uint32_t weap) {
+    uint32_t ammo = rds32(weap + 0xa8);
+    if (!ammo || FORM_TYPE(ammo) != 85) return 0;
+    uint32_t first = rds32(ammo + 0x18);
+    return first && FORM_TYPE(first) != 41;
+}
+
+void fme_reload_swap_ammo_weapon(uint32_t pc, uint32_t weap) {
+    if (!fme_reload_no_ammo_swap || !ptr_ok(pc) || !ptr_ok(weap) || !fx || !fx->call_this) return;
+    if (fme_weapon_is_rockit(weap)) return;
+    if (!fme_weapon_has_ammo(pc, weap)) return;
+    int should = rdsf(pc + 0xd50) >= rdsf(0x11cd158u + 4);
+    uint32_t args[2] = {should ? 1u : 0u, 0};
+    fx->call_this(0x9462c0u, pc, 2, args);   // PlayerCharacter::SelectDefaultAmmo
+    if (should) wrsf(pc + 0xd50, 0.0f);
+}
+
+void fme_reload_swap_ammo(uint32_t pc) {
+    if (!fme_reload_no_ammo_swap || !ptr_ok(pc)) return;
+    uint32_t weap = fme_equipped_object(pc, 5);
+    if (weap) fme_reload_swap_ammo_weapon(pc, weap);
+}
+
+// bDelayPostCombatLevelUp / bDelayPostCombatReputationPopup share this 3000 ms latch.
+int fme_recent_combat(uint32_t pc) {
+    uint32_t ms = rds32(0x11f6394u + 0x14);
+    if (ptr_ok(pc) && rds8(pc + 0xdf0)) {
+        fme_recent_combat_ms = ms;
+        return 1;
+    }
+    return (uint32_t)(ms - fme_recent_combat_ms) < 3000u;
+}
+
+// The angle helpers the stuck-projectile check uses (Stewie's dAtan approximation, float inputs).
+static double fme_datan(double value) {
+    int sign = value < 0;
+    if (sign) value = -value;
+    int complement = value > 1.0;
+    if (complement) value = 1.0 / value;
+    int region = value > 0.2679491924311227;
+    if (region) value = (value - 0.5773502691896257) / (1.0 + 0.5773502691896257 * value);
+    double res = value;
+    value *= value;
+    res *= (1.6867629106 + value * 0.4378497304) / (1.6867633134 + value);
+    if (region) res += 0.5235987755982989;
+    if (complement) res = 1.5707963267948966 - res;
+    return sign ? -res : res;
+}
+
+static double fme_vector_angle2d(float x, float y) {
+    if (y == 0.0f) return x <= 0.0f ? 4.71238898038469 : 1.5707963267948966;
+    double angle = fme_datan((double)(x / y));
+    if ((double)y < 0.0) angle += 3.141592653589793;
+    return angle;
+}
+
+static double fme_angle_between(float x, float y, float offset) {
+    double angle = fme_vector_angle2d(x, y) - (double)offset;
+    if (angle > -3.141592653589793) {
+        if (angle > 3.141592653589793) angle = 6.283185307179586 - angle;
+    } else {
+        angle += 6.283185307179586;
+    }
+    return angle * 57.295779513;
+}
+
+// bNoDespawnVisibleStuckProjectiles: the replace-call at 0x9B8146. Either refresh the lifetime
+// when the projectile is in the player's view, or keep the engine's Kill().
+void fme_keep_stuck(uint32_t proj) {
+    if (!fme_keep_stuck_proj || !ptr_ok(proj) || !fx || !fx->call_this) return;
+    uint32_t pc = player();
+    int in_view = 0;
+    if (ptr_ok(pc)) {
+        if (rds8(pc + 0x64b)) {
+            uint32_t sg = rds32(0x11deb7cu), cam = ptr_ok(sg) ? rds32(sg + 0xac) : 0;
+            if (ptr_ok(cam)) {
+                uint32_t xy = gcalloc(1, 8);
+                if (xy) {
+                    uint32_t a[4] = {proj + 0x30, xy, xy + 4, fbits(0.0000099999997f)};
+                    in_view = fx->call_this(0xa6fc50u, cam, 4, a) & 0xff;
+                    gfree(xy);
+                }
+            }
+        } else {
+            uint32_t vt = rds32(pc), fn = ptr_ok(vt) ? rds32(vt + 0x2bc) : 0;
+            float rotation = 0.0f;
+            if (fn) {
+                uint32_t zero = 0;
+                fx->call_this(fn, pc, 1, &zero);
+                rotation = (float)fpop(&(FMECall){.cpu = rt_cpu()});
+            }
+            float dx = rdsf(proj + 0x30) - rdsf(pc + 0x30);
+            float dy = rdsf(proj + 0x34) - rdsf(pc + 0x34);
+            in_view = fabs(fme_angle_between(dx, dy, rotation)) < 90.0;
+        }
+    }
+    if (in_view) wrsf(proj + 0x158, 10.0f);
+    else fx->call_this(0x9bc8f0u, proj, 0, NULL);   // Projectile::Kill
+}
+
+// bPowerArmorPreventsScreenBlood: the compare at 0x88E9D6. Skip the splatter when the hit is on
+// the player and the hit part is already in power armor ([ebp-0x23]).
+int fme_pa_screen_blood_skip(uint32_t target, uint32_t worn_pa) {
+    return target != player() || worn_pa != 0;
+}
+
+// bArmorPreventsBloodDecals: the three blood decisions and the 0x9B6335 armor-penetrated flag.
+int fme_armor_penetrated(float damage, uint32_t hit) {
+    if (!(damage > rdsf(hit + 0x14))) return 0;
+    wrs8(hit + 0x5b, (uint8_t)(rds8(hit + 0x5b) | 0x80));
+    wrsf(hit + 0x14, damage);
+    return 1;
+}
+
+int fme_armor_blood_skip(uint32_t bp, uint32_t ebx) {
+    if (!rds32(bp - 0x98)) return 1;
+    if (rds32(bp - 0x78) == 6) {   // kMaterialType_Organic
+        uint32_t hit = rds32(ebx + 0x0c);
+        if (ptr_ok(hit) && (int32_t)rds32(hit + 0x58) >= 0) {
+            wrs32(bp - 0x8c, 0);   // clear the impact data set: no blood particles
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int fme_armor_blood_env_skip(uint32_t ebx) {
+    uint32_t hit = rds32(ebx + 0x0c);
+    return !ptr_ok(hit) || (int32_t)rds32(hit + 0x58) >= 0;
+}
+
+int fme_armor_blood_weapon_skip(uint32_t material, uint32_t hit) {
+    return material == 6 && ptr_ok(hit) && (int32_t)rds32(hit + 0x58) >= 0;
+}
+
+// bVatsExitKey: remember the MenuMode edge state at 0x86F3FC and act in PlayerCharacter::Update.
+int fme_vats_exit_store(uint32_t pc) {
+    uint32_t ig = rds32(0x11f35ccu);
+    fme_vats_menu_pressed = 0;
+    if (ig && fx && fx->call_this) {
+        uint32_t a[2] = {0x0e, 1};   // MenuMode, isPressed
+        fme_vats_menu_pressed = fx->call_this(0xa24660u, ig, 2, a) & 0xff;
+    }
+    fme_vats_controller_lt = rds8(0x11f35a8u + 6) != 0;   // bLeftTrigger
+    return rdsf(pc + 0xe18) != 0.0f;   // pc->killCamTimer != 0
+}
+
+static void fme_vats_stop_cam(void) {
+    uint32_t pc = player();
+    if (!ptr_ok(pc) || !fx || !fx->call_this) return;
+    uint32_t target = rds32(0x11f2250u);
+    if (target && target == rds32(0x11f2320u) && ptr_ok(target)) {
+        float ap = rdsf(target + 0x20);
+        if (ap != 0.0f && rds8(target + 6) == 0 &&
+            (rds32(0x11f2250u + 0x10) || rdsf(0x11f2250u + 0x18) != 0.0f)) {
+            uint32_t fn = rds32(rds32(pc) + 0x33c);   // Actor::DamageActionPoints (vtable slot 0xCF)
+            if (fn) fx->call_this(fn, pc, 1, (uint32_t[]){fbits(ap)});
+        }
+    }
+    if (rds32(0x11f2250u + 0x3c)) {   // numKills: restore Grim Reaper's Sprint AP
+        float mod = 0.0f;
+        uint32_t weap = fme_equipped_object(pc, 5);
+        if (!weap) weap = rds32(0x11ca278u);
+        mod = fme_entrypoint_float(35, pc, weap, pc, mod);
+        if (mod > 0.0f) fx->call_this(0x88b740u, pc, 2, (uint32_t[]){12, fbits(mod)});
+        wrs32(0x11f2250u + 0x3c, 0);
+    }
+    fx->call_this(0x93e770u, pc, 2, (uint32_t[]){2, 0});   // PlayerCharacter::ForceEndKillcam
+}
+
+void fme_vats_exit_callback(void) {
+    if (!fme_vats_exit_key) return;
+    uint32_t pc = player();
+    if (!ptr_ok(pc) || rds32(0x11f2258u) != 4 || rdsf(pc + 0xe18) > 0.0f) return;
+    uint8_t mb[8] = {0};
+    if (fme_mouse_buttons) fme_mouse_buttons(mb);
+    if (!mb[1] && !fme_vats_menu_pressed && !fme_vats_controller_lt) return;
+    if (fme_vats_menu_pressed) {
+        uint32_t ig = rds32(0x11f35ccu);
+        if (ig) wrs16(ig + 0x1b92, (uint16_t)(rds16(ig + 0x1b92) | 8));
+    }
+    if (fme_vats_exit_instant) {
+        fme_vats_stop_cam();
+    } else {
+        for (int n = 0; n < 256 && rds32(0x11f2250u); n++) {
+            uint32_t args[2] = {0x16, 0};
+            fx->call_this(0x9c88a0u, 0x11f2250u, 2, args);   // VATS::Unclick
+        }
+    }
 }
 
 int fme_vats_skip_friendly(uint32_t actor) {

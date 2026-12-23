@@ -490,3 +490,35 @@ c72ea3 { uint32_t fme_jip_player_shape(uint32_t, uint32_t, uint32_t); uint32_t s
 89195e { int fme_companion_weapon_broke(uint32_t); if ((R_eax & 0xff) && fme_companion_weapon_broke(rd32(R_ebp - 0x70))) R_eax = 0; }
 # Stewie: skip skill menu if no points to assign.
 7850e2 { void fme_skip_skill_menu(uint32_t); fme_skip_skill_menu(rd32(0x11d9fdc)); }
+# Stewie bRunSlowerInWater: replace the movement-speed tail and clear cached walk/run speeds
+# when the actor's in-water state changes.
+647ee0 { extern int fme_run_slower_water; double fme_water_move_speed(uint32_t, double); if (fme_run_slower_water) wrf(R_ebp - 8, (float)fme_water_move_speed(rd32(R_ebp + 8), rdf(R_ebp - 8))); }
+8899ec { extern int fme_run_slower_water; void fme_water_state(uint32_t, uint32_t); if (fme_run_slower_water) { wr8(R_ebp - 0x70, rd8(R_ebp - 0x238)); fme_water_state(rd32(R_ebp - 0x208), rd8(R_ebp - 0x71)); goto L_889a04; } }
+# Stewie bSlowBreathRegen: gradual player breath recovery and the out-of-water breath meter.
+889a88 { extern int fme_slow_breath; void fme_slow_breath_apply(uint32_t, uint32_t, float); if (fme_slow_breath) { fme_slow_breath_apply(R_ecx, R_edx, rdf(R_esp)); R_esp += 4; goto L_889d43; } }
+77e5f1 { extern int fme_slow_breath, fme_breath_meter_out; int fme_breath_show(uint32_t); if (fme_slow_breath && fme_breath_meter_out) { if (fme_breath_show(R_ebp)) goto L_77e5f9; goto L_77e63a; } }
+# Stewie bLightStepAffectsCompanions: reroll the mine chance for teammates with the player's perks.
+9c3bd1 { extern int fme_lightstep_companions; int fme_lightstep_mine(uint32_t, uint32_t, uint32_t, uint32_t); if (fme_lightstep_companions) { R_eax = fme_lightstep_mine(R_ecx, rd32(R_esp), rd32(R_esp + 4), rd32(R_esp + 8)) & 0xff; R_esp += 12; goto L_9c3bd6; } }
+# Stewie bReloadingWithNoAmmoSwapsAmmoTypes: swap to a loaded ammo type instead of reloading dry.
+95db98 { extern int fme_reload_no_ammo_swap; void fme_reload_swap_ammo(uint32_t); if (fme_reload_no_ammo_swap && !rd32(R_ebp - 0x20)) { fme_reload_swap_ammo(rd32(R_ebp - 0x5c)); goto L_95dd9e; } }
+95d675 { extern int fme_reload_no_ammo_swap; void fme_reload_swap_ammo(uint32_t); if (fme_reload_no_ammo_swap) { if (!rd32(R_ebp - 0x24)) { fme_reload_swap_ammo(rd32(R_ebp - 0x64)); goto L_95d83c; } R_eax = 0x95d83cu; goto L_95d83c; } }
+# Stewie bVatsExitKey: capture MenuMode/LT state in the killcam and act during player update.
+86f3fc { extern int fme_vats_exit_key; int fme_vats_exit_store(uint32_t); if (fme_vats_exit_key) { R_eax = fme_vats_exit_store(R_ecx) & 0xff; goto L_86f401; } }
+940c7d { extern int fme_vats_exit_key; void fme_vats_exit_callback(void); if (fme_vats_exit_key) fme_vats_exit_callback(); }
+# Stewie bDelayPostCombatLevelUp / bDelayPostCombatReputationPopup: the shared 3 s combat latch.
+943990 { extern int fme_delay_levelup; int fme_recent_combat(uint32_t); if (fme_delay_levelup) { R_eax = fme_recent_combat(R_ecx) & 0xff; R_esp += 4; goto L_943995; } }
+943a05 { extern int fme_delay_reputation; int fme_recent_combat(uint32_t); if (fme_delay_reputation) { R_eax = fme_recent_combat(R_ecx) & 0xff; R_esp += 4; goto L_943a0a; } }
+615f32 { extern int fme_delay_reputation; int fme_recent_combat(uint32_t); if (fme_delay_reputation) { R_eax = fme_recent_combat(R_ecx) & 0xff; R_esp += 4; goto L_615f37; } }
+61622a { extern int fme_delay_reputation; int fme_recent_combat(uint32_t); if (fme_delay_reputation) { R_eax = fme_recent_combat(R_ecx) & 0xff; R_esp += 4; goto L_61622f; } }
+615973 { extern int fme_delay_reputation; int fme_recent_combat(uint32_t); if (fme_delay_reputation) { R_eax = fme_recent_combat(R_ecx) & 0xff; R_esp += 4; goto L_615978; } }
+615c2b { extern int fme_delay_reputation; int fme_recent_combat(uint32_t); if (fme_delay_reputation) { R_eax = fme_recent_combat(R_ecx) & 0xff; R_esp += 4; goto L_615c30; } }
+# Stewie bNoDespawnVisibleStuckProjectiles: refresh lifetime while the projectile is in view.
+9b8146 { extern int fme_keep_stuck_proj; void fme_keep_stuck(uint32_t); if (fme_keep_stuck_proj) { fme_keep_stuck(R_ecx); goto L_9b814b; } }
+# Stewie bPowerArmorPreventsScreenBlood: skip the player's screen splatter on a power-armored part.
+88e9d6 { extern int fme_pa_no_screen_blood; int fme_pa_screen_blood_skip(uint32_t, uint32_t); if (fme_pa_no_screen_blood) { if (fme_pa_screen_blood_skip(R_edx, rd8(R_ebp - 0x23))) goto L_88ea0d; goto L_88e9de; } }
+# Stewie bArmorPreventsBloodDecals: skip actor/environment/weapon blood for non-penetrating hits
+# and add the armor-penetrated hit flag that JIP's Windows DLL would provide.
+88edc2 { extern int fme_armor_no_blood_decals; int fme_armor_blood_skip(uint32_t, uint32_t); if (fme_armor_no_blood_decals) { if (fme_armor_blood_skip(R_ebp, R_ebx)) goto L_88f0e4; goto L_88edcf; } }
+88f37d { extern int fme_armor_no_blood_decals; int fme_armor_blood_env_skip(uint32_t); if (fme_armor_no_blood_decals && fme_armor_blood_env_skip(R_ebx)) goto L_88fac9; }
+88fd54 { extern int fme_armor_no_blood_decals; int fme_armor_blood_weapon_skip(uint32_t, uint32_t); if (fme_armor_no_blood_decals && fme_armor_blood_weapon_skip(rd32(R_esp), rd32(R_ebp + 0xc))) { R_eax = 0; R_esp += 4; goto L_88fd59; } }
+9b6335 { extern int fme_armor_no_blood_decals; int fme_armor_penetrated(float, uint32_t); if (fme_armor_no_blood_decals) { if (fme_armor_penetrated(rdf(R_ebp - 0xc), R_ecx)) goto L_9b6351; goto L_9b63d2; } }
