@@ -522,3 +522,63 @@ c72ea3 { uint32_t fme_jip_player_shape(uint32_t, uint32_t, uint32_t); uint32_t s
 88f37d { extern int fme_armor_no_blood_decals; int fme_armor_blood_env_skip(uint32_t); if (fme_armor_no_blood_decals && fme_armor_blood_env_skip(R_ebx)) goto L_88fac9; }
 88fd54 { extern int fme_armor_no_blood_decals; int fme_armor_blood_weapon_skip(uint32_t, uint32_t); if (fme_armor_no_blood_decals && fme_armor_blood_weapon_skip(rd32(R_esp), rd32(R_ebp + 0xc))) { R_eax = 0; R_esp += 4; goto L_88fd59; } }
 9b6335 { extern int fme_armor_no_blood_decals; int fme_armor_penetrated(float, uint32_t); if (fme_armor_no_blood_decals) { if (fme_armor_penetrated(rdf(R_ebp - 0xc), R_ecx)) goto L_9b6351; goto L_9b63d2; } }
+# Phase 5A: Depth Resolve (RESZ path). ISDOF's DepthParams c2 after ImageSpaceEffectDepthOfField::UpdateParams.
+bd66c0 { extern int fme_depth_resolve, fme_dr_in_update; uint32_t fme_dr_update_params(uint32_t, uint32_t); if (fme_depth_resolve && !fme_dr_in_update) { R_eax = fme_dr_update_params(R_ecx, rd32(R_esp + 4)); R_esp += 8; return; } }
+# ImageSpaceManager::GetDepthTexture returns the resolved INTZ texture.
+b54090 { extern int fme_depth_resolve; uint32_t fme_dr_get_depth_texture(void); if (fme_depth_resolve) { R_eax = fme_dr_get_depth_texture(); R_esp += 4; return; } }
+# TESMain::RenderDepthOfField: the plugin replaces it with BSRenderedTexture::StopOffscreen only.
+875e40 { extern int fme_depth_resolve; void fme_dr_render_dof(uint32_t); if (fme_depth_resolve) { fme_dr_render_dof(R_ecx); R_esp += 12; return; } }
+# Omit the obsolete depth geometry groups and the original aiming blur.
+b64057 { extern int fme_depth_resolve; if (fme_depth_resolve) goto L_b640a8; }
+870eb3 { extern int fme_depth_resolve; if (fme_depth_resolve) goto L_870ee8; }
+# Move the first alpha group from PreResolveDepth to just after the first RESZ.
+# Keep the original stack cleanup, water copy, batches and second alpha group.
+b65c43 { extern int fme_depth_resolve; if (fme_depth_resolve) goto L_b65c4a; }
+b65c4c { extern int fme_depth_resolve; if (fme_depth_resolve) goto L_b65c53; }
+b65c60 { extern int fme_depth_resolve; void fme_dr_accum_entry(uint32_t); if (fme_depth_resolve) fme_dr_accum_entry(rd32(R_esp + 4)); }
+b65d3a { extern int fme_depth_resolve; void fme_dr_accum_post(uint32_t); if (fme_depth_resolve) fme_dr_accum_post(R_esi); }
+# Detach the persistent depth texture before DoF returns its borrowed textures.
+bd6a30 { extern int fme_depth_resolve; void fme_dr_clear_depth(uint32_t); if (fme_depth_resolve) fme_dr_clear_depth(R_ecx); }
+# Phase 5A: Vanilla Plus Terrain constants. InitShaderConstants adds LandSpec/LandHeight/StandardFog*/
+# LandLODSpec/Pointlight* to ShadowLightShader's pixel constant map.
+b7e430 { extern int fme_vp_terrain, fme_vpt_guard; void fme_vpt_init_constants(uint32_t); if (fme_vp_terrain && !fme_vpt_guard) { fme_vpt_init_constants(R_ecx); R_esp += 4; return; } }
+# BSShaderPPLightingProperty::SetLandscapeSpecularExponents (ret 0x28).
+b66640 { extern int fme_vp_terrain; void fme_vpt_set_specular(uint32_t, uint32_t); if (fme_vp_terrain) { fme_vpt_set_specular(R_ecx, R_esp); R_esp += 44; return; } }
+# ShadowLightShader::UpdateToggles (ret 0x18): per-pass LandSpec/LandHeight/LandLODSpec and entry enables.
+b795b0 { extern int fme_vp_terrain, fme_vpt_guard; uint32_t fme_vpt_update_toggles(uint32_t, uint32_t); if (fme_vp_terrain && !fme_vpt_guard) { R_eax = fme_vpt_update_toggles(R_ecx, R_esp); R_esp += 0x1c; return; } }
+# ShadowLightShader::LoadStagesAndPasses (0xB7A730) / Reinitialize (0xB78980): EyePosition vertex-constant flags.
+b7a730 { extern int fme_vp_terrain, fme_vpt_guard; uint32_t fme_vpt_load_stages(uint32_t); if (fme_vp_terrain && !fme_vpt_guard) { R_eax = fme_vpt_load_stages(R_ecx); R_esp += 4; return; } }
+b78980 { extern int fme_vp_terrain, fme_vpt_guard; void fme_vpt_reinitialize(uint32_t); if (fme_vp_terrain && !fme_vpt_guard) { fme_vpt_reinitialize(R_ecx); R_esp += 4; return; } }
+# BSShaderPPLightingProperty::AddPasses (0xBDF790, ret 0x18): record the terrain camera bound.
+bdf790 { extern int fme_vp_terrain; void fme_vpt_add_passes_capture(uint32_t, uint32_t); if (fme_vp_terrain) fme_vpt_add_passes_capture(R_ecx, R_esp); }
+# BSShaderPPLightingProperty::AddPass_Landscape (0xBDF3E0, ret 0x1c): 24-pointlight pass generation.
+bdf3e0 { extern int fme_vp_terrain; int fme_vpt_add_pass_landscape(uint32_t, uint32_t); if (fme_vp_terrain && fme_vpt_add_pass_landscape(R_ecx, R_esp)) { R_esp += 0x20; return; } }
+# ShadowLightShader::UpdateLights call (0xB7DBAC -> 0xB78A90, ret 0x54): landscape lighting, original otherwise.
+b7dbac { extern int fme_vp_terrain; int fme_vpt_update_lights_call(uint32_t, uint32_t); if (fme_vp_terrain && fme_vpt_update_lights_call(R_ecx, R_esp)) { R_esp += 0x54; goto L_b7dbb1; } }
+# Phase 5A: Vanilla Plus Particles. Vertex declarations (GetDecl_Particles at 0xE69790,
+# GetDecl_ParticlesSubTexture at 0xE696A0) add TEXCOORD1; pack entry points fill the larger stride.
+e69790 { extern int fme_vp_particles; uint32_t fme_vpp_get_decl_particles(uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_get_decl_particles(R_ecx); R_esp += 4; return; } }
+e696a0 { extern int fme_vp_particles; uint32_t fme_vpp_get_decl_subtex(uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_get_decl_subtex(R_ecx); R_esp += 4; return; } }
+# PackPoints (0xE6AB40, ret 0x20), PackPointsSubTexture (0xE69EA0, ret 0x1c), PackParticleStrips (0xE6D3A0, ret 0x14).
+e6ab40 { extern int fme_vp_particles; void fme_vpp_pack_points(uint32_t, uint32_t); if (fme_vp_particles) { fme_vpp_pack_points(R_ecx, R_esp); R_esp += 0x24; return; } }
+e69ea0 { extern int fme_vp_particles; void fme_vpp_pack_points_subtex(uint32_t, uint32_t); if (fme_vp_particles) { fme_vpp_pack_points_subtex(R_ecx, R_esp); R_esp += 0x20; return; } }
+e6d3a0 { extern int fme_vp_particles; uint32_t fme_vpp_pack_strips(uint32_t, uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_pack_strips(R_ecx, R_esp); R_esp += 0x18; return; } }
+# Stride immediates 40->44 / 36->40 in the particle render paths.
+e704db { extern int fme_vp_particles; int fme_vpp_stride_set(uint32_t, uint32_t); if (fme_vp_particles && fme_vpp_stride_set(R_ecx, 44)) goto L_e704e1; }
+e70580 { extern int fme_vp_particles; int fme_vpp_stride_set(uint32_t, uint32_t); if (fme_vp_particles && fme_vpp_stride_set(R_eax, 40)) goto L_e70586; }
+e708ba { extern int fme_vp_particles; int fme_vpp_stride_set(uint32_t, uint32_t); if (fme_vp_particles && fme_vpp_stride_set(R_eax, 44)) goto L_e708c0; }
+e708fb { extern int fme_vp_particles; int fme_vpp_stride_set(uint32_t, uint32_t); if (fme_vp_particles && fme_vpp_stride_set(R_ecx, 40)) goto L_e70901; }
+# Lock size scaling at the three particle call sites (0xE8BFF0, thiscall ret 0x10).
+e7052d { extern int fme_vp_particles; uint32_t fme_vpp_lock_vb(uint32_t, uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_lock_vb(R_ecx, R_esp); R_esp += 0x10; goto L_e70532; } }
+e705d0 { extern int fme_vp_particles; uint32_t fme_vpp_lock_vb(uint32_t, uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_lock_vb(R_ecx, R_esp); R_esp += 0x10; goto L_e705d5; } }
+e709f3 { extern int fme_vp_particles; uint32_t fme_vpp_lock_vb(uint32_t, uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_lock_vb(R_ecx, R_esp); R_esp += 0x10; goto L_e709f8; } }
+# BSShaderNoLighting::LoadShaders calls (0xBC8D33 and 0xBC9A06 -> 0xBC5C40).
+bc8d33 { extern int fme_vp_particles; void fme_vpp_load_shaders(uint32_t); if (fme_vp_particles) { fme_vpp_load_shaders(R_ecx); goto L_bc8d38; } }
+bc9a06 { extern int fme_vp_particles; void fme_vpp_load_shaders(uint32_t); if (fme_vp_particles) { fme_vpp_load_shaders(R_ecx); goto L_bc9a0b; } }
+# BSShaderNoLighting::LoadStagesAndPasses (0xBC8D3B jmp / 0xBC9A0D call -> 0xBC77E0): add 22 depth stages.
+bc8d3b { extern int fme_vp_particles; uint32_t fme_vpp_load_stages(uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_load_stages(R_ecx); R_esp += 4; return; } }
+bc9a0d { extern int fme_vp_particles; uint32_t fme_vpp_load_stages(uint32_t); if (fme_vp_particles) { R_eax = fme_vpp_load_stages(R_ecx); goto L_bc9a12; } }
+# BSShaderNoLighting virtual methods: SetupTextures (0xBC8D40), UpdateConstants (0xBC9A50), PostRenderSetup (0xBC8D90).
+bc8d40 { extern int fme_vp_particles, fme_vpp_guard; void fme_vpp_setup_textures(uint32_t, uint32_t); if (fme_vp_particles && !fme_vpp_guard) { fme_vpp_setup_textures(R_ecx, rd32(R_esp + 4)); R_esp += 8; return; } }
+bc9a50 { extern int fme_vp_particles, fme_vpp_guard; void fme_vpp_update_constants(uint32_t, uint32_t); if (fme_vp_particles && !fme_vpp_guard) { fme_vpp_update_constants(R_ecx, rd32(R_esp + 4)); R_esp += 8; return; } }
+bc8d90 { extern int fme_vp_particles, fme_vpp_guard; void fme_vpp_post_render_setup(uint32_t, uint32_t); if (fme_vp_particles && !fme_vpp_guard) { fme_vpp_post_render_setup(R_ecx, rd32(R_esp + 4)); R_esp += 8; return; } }

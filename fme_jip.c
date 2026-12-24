@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <stdarg.h>
 #include <time.h>
 #include <stdatomic.h>
 #include <math.h>
@@ -3937,6 +3938,9 @@ static int ptr_ok(uint32_t p) {
     return p > 0x10000 && p < 0xFF000000;
 }
 int fme_shader_loader, fme_lod_flicker_fix, fme_allow_unsafe_shaders;
+// Only staged shader packs with a native provider may be enabled. The
+// particle provider covers the larger vertex layout, packing and soft draw pass.
+int fme_depth_resolve, fme_vp_terrain, fme_vp_particles;
 int fme_local_map_res;
 static _Atomic int early_render_loaded;
 static pthread_mutex_t render_config_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -4014,7 +4018,7 @@ static int shader_check_compat(const char *name, const uint8_t *buf, size_t len,
         return 0;
     }
     const char *dep_reason = NULL;
-    if (!strcasecmp(name, "ISDOF.pso") || !strcasecmp(name, "ISDOF.vso"))
+    if (!fme_depth_resolve && (!strcasecmp(name, "ISDOF.pso") || !strcasecmp(name, "ISDOF.vso")))
         dep_reason = "DepthResolve (ISDOF)";
     int has_ctab = 0;
     size_t pos = 4;
@@ -4060,19 +4064,23 @@ static int shader_check_compat(const char *name, const uint8_t *buf, size_t len,
                     *skip_reason = "unterminated CTAB constant name";
                     return 0;
                 }
-                if (!dep_reason) {
-                    if (!strcasecmp(cn, "DepthParams"))
-                        dep_reason = "DepthResolve (DepthParams)";
-                    else if (!strcasecmp(cn, "LandLODSpec"))
-                        dep_reason = "VanillaPlusTerrain (LandLODSpec)";
+                // Record the first *unmet* requirement. A provided constant
+                // must not mask a later dependency in the same CTAB.
+                if (dep_reason) continue;
+                if (!fme_depth_resolve && !strcasecmp(cn, "DepthParams"))
+                    dep_reason = "DepthResolve (DepthParams)";
+                else if (!fme_vp_terrain && !strcasecmp(cn, "LandLODSpec"))
+                    dep_reason = "VanillaPlusTerrain (LandLODSpec)";
+                else if (!fme_vp_terrain && !strcasecmp(cn, "LandSpec"))
+                    dep_reason = "VanillaPlusTerrain (LandSpec)";
+                else if (!fme_vp_terrain && !strcasecmp(cn, "EyePosition") &&
+                         hi == 0xfffeu && !strncasecmp(name, "SLS2", 4))
+                    dep_reason = "VanillaPlusTerrain (SLS2 VS)";
+                else if (!fme_vp_particles) {
+                    if (!strcasecmp(cn, "DepthConstants") || !strcasecmp(cn, "SoftScaleAndScreenSize"))
+                        dep_reason = "VanillaPlusParticles (soft depth)";
                     else if (!strcasecmp(cn, "Size") && regidx == 41 && !strncasecmp(name, "NOLIGHT", 7))
                         dep_reason = "VanillaPlusParticles (Size c41)";
-                    else if (!strcasecmp(cn, "LandSpec"))
-                        dep_reason = "VanillaPlusTerrain (LandSpec)";
-                    else if (!strcasecmp(cn, "EyePosition") && hi == 0xfffeu && !strncasecmp(name, "SLS2", 4))
-                        dep_reason = "VanillaPlusTerrain (SLS2 VS)";
-                    else if (!strcasecmp(cn, "DepthConstants") || !strcasecmp(cn, "SoftScaleAndScreenSize"))
-                        dep_reason = "VanillaPlusParticles (soft depth)";
                     else if ((!strcasecmp(cn, "WorldViewProjMatrix") || !strcasecmp(cn, "Falloff")) &&
                              hi == 0xfffeu && !strncasecmp(name, "NOLIGHT", 7))
                         dep_reason = "VanillaPlusParticles (NOLIGHT VS)";
@@ -4081,7 +4089,7 @@ static int shader_check_compat(const char *name, const uint8_t *buf, size_t len,
         }
         pos = next;
     }
-    if (!dep_reason && hi == 0xffffu && lo >= 0x0300u && !strncasecmp(name, "NOLIGHT", 7))
+    if (!dep_reason && !fme_vp_particles && hi == 0xffffu && lo >= 0x0300u && !strncasecmp(name, "NOLIGHT", 7))
         dep_reason = "VanillaPlusParticles (NOLIGHT ps_3_0)";
     if (fme_allow_unsafe_shaders) return 1;
     if (dep_reason) {
@@ -4198,6 +4206,1648 @@ void fme_lff_proj_persp(uint32_t renderer, uint32_t frustum) {
     wrsf(renderer + 0x9e8u, zt / far_p);
     wrsf(renderer + 0x9f8u, -zt);
 }
+
+// ---- Phase 5A: native Depth Resolve (RESZ path) ------------------------------------------------
+// Port of Depth Resolve 1.3.1's RESZ branch (Depth Resolve - NVSE 93991). The other branch uses
+// NvAPI_D3D9_StretchRectEx, which this platform does not have; mtld3d's CheckDeviceFormat(RESZ)
+// returns D3D_OK and its SetTexture + point-size RESZ resolve is implemented, so the RESZ path is
+// the one we run (the Windows plugin picks the same branch whenever RESZ is available).
+//
+// The native pieces are:
+//   * ISDOF's DepthParams float4 c2: (-100000000, near, far - near, near * far), written after the
+//     engine's ImageSpaceEffectDepthOfField::UpdateParams() has run (0xBD66C0).
+//   * A lazily created INTZ texture (IDirect3DTexture9 + the engine's BSD3DTexture wrapper).
+//   * ImageSpaceManager::GetDepthTexture (0xB54090) returns that texture.
+//   * ResolveDepth inserts the RESZ point draw around BSShaderAccumulator's water passes.
+// The hook-side entry points below are called from hooks.txt.
+int fme_dr_in_update;
+static int fme_dr_trace_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *v = getenv("FME_DEPTH_TRACE");
+        enabled = v && *v && strcmp(v, "0");
+    }
+    return enabled && fx && fx->log;
+}
+static uint32_t fme_dr_intz;
+static uint32_t fme_dr_scratch;  // zero point (12 bytes) and saved POINTSIZE (4 bytes)
+
+static uint32_t fme_dr_new_texture_data(uint32_t tex, uint32_t d3dtex) {
+    uint32_t data = gcalloc(1, 0x6cu);
+    if (!data) return 0;
+    uint32_t aa[2] = {tex, rds32(0x11c73b4u)};
+    fx->call_this(0xe8a260u, data, 2, aa);   // NiDX9TextureData constructor(texture, renderer)
+    wrs32(data + 0x64u, d3dtex);
+    uint32_t vt = rds32(data), fn = vt ? rds32(vt + 44u * 4u) : 0;
+    if (fn) {
+        uint32_t a1 = d3dtex;
+        fx->call_this(fn, data, 1, &a1);     // NiDX9TextureData::InitializeFromD3DTexture
+    }
+    return data;
+}
+
+static uint32_t fme_dr_new_texture(void) {
+    // NiTexture's width and height slots are pure virtual. VATS queries
+    // both when binding the DoF input. Reuse the engine's NiSourceTexture
+    // accessors, which read rendererData + 0x0c/0x10. Keep their fallback
+    // pointers at +0x38/+0x3c null if rendererData is ever detached.
+    const uint32_t size = 0x40, slots = 41;
+    uint32_t tex = gcalloc(1, size + slots * 4);
+    if (!tex) return 0;
+    fx->call_this(0xa5c200u, tex, 0, NULL); // NiObjectNET constructor
+    uint32_t vt = tex + size;
+    for (uint32_t i = 0; i < slots; i++)
+        wrs32(vt + 4 * i, rds32(0x109b944u + 4 * i));
+    wrs32(vt + 37 * 4, 0xa5f940u);
+    wrs32(vt + 38 * 4, 0xa5f970u);
+    wrs32(tex, vt);
+    wrs32(tex + 0x18u, 6u); // PIX_DEFAULT
+    wrs32(tex + 0x1cu, 3u); // ALPHA_DEFAULT
+    wrs32(tex + 0x20u, 2u); // MIP_DEFAULT
+    fx->call_this(0xa5f7b0u, tex, 0, NULL); // AddTextureToList
+    return tex;
+}
+
+static uint32_t fme_dr_get_intz(uint32_t w, uint32_t h) {
+    if (fme_dr_intz) return fme_dr_intz;
+    uint32_t renderer = rds32(0x11c73b4u);
+    if (!renderer) return 0;
+    if (!w || !h) {
+        w = fx->call_this(0xb6c1a0u, renderer, 0, NULL);
+        h = fx->call_this(0xb6c1d0u, renderer, 0, NULL);
+    }
+    if (!w || !h) return 0;
+    uint32_t device = rds32(renderer + 0x288u);
+    if (!device) return 0;
+    uint32_t out = gcalloc(1, 4);
+    if (!out) return 0;
+    uint32_t ca[9] = {device, w, h, 1u, 2u /* D3DUSAGE_DEPTHSTENCIL */, 0x5a544e49u /* 'INTZ' */,
+                      0u /* D3DPOOL_DEFAULT */, out, 0u};
+    uint32_t vt = rds32(device), cf = vt ? rds32(vt + 0x5cu) : 0;  // IDirect3DDevice9::CreateTexture
+    uint32_t hr = cf ? fx->call(cf, 9, ca) : 0x80004005u;
+    uint32_t d3dtex = (int32_t)hr < 0 ? 0 : rds32(out);
+    gfree(out);
+    if (!d3dtex) return 0;
+    uint32_t tex = fme_dr_new_texture();
+    if (!tex) return 0;
+    uint32_t data = fme_dr_new_texture_data(tex, d3dtex);
+    if (!data) return 0;
+    wrs32(tex + 0x24u, data);
+    // The cache owns a NiTexture reference independent of the temporary
+    // ImageSpaceTexture bindings that are released at the end of each pass.
+    fx->call_this(0x40f6e0u, tex, 0, NULL);
+    fme_dr_intz = tex;
+    return tex;
+}
+
+uint32_t fme_dr_get_depth_texture(void) {
+    fme_early_render_config_init();
+    if (!fme_depth_resolve) return 0;
+    return fme_dr_get_intz(0, 0);
+}
+
+static void fme_dr_resolve_depth(void) {
+    uint32_t tex = fme_dr_get_intz(0, 0);
+    if (!tex) return;
+    uint32_t renderer = rds32(0x11c73b4u);
+    uint32_t device = renderer ? rds32(renderer + 0x288u) : 0;
+    if (!device) return;
+    uint32_t data = rds32(tex + 0x24u);
+    uint32_t dvt = data ? rds32(data) : 0;
+    uint32_t gf = dvt ? rds32(dvt + 0x9cu) : 0;   // NiDX9TextureData::GetD3DTexture
+    uint32_t d3dtex = gf ? fx->call_this(gf, data, 0, NULL) : 0;
+    if (!d3dtex) return;
+    uint32_t vt = rds32(device);
+    if (!vt) return;
+    uint32_t settex = rds32(vt + 0x104u), draw = rds32(vt + 0x14cu);
+    uint32_t getstate = rds32(vt + 0xe8u), setstate = rds32(vt + 0xe4u);
+    if (!settex || !draw || !getstate || !setstate) return;
+    // Acquire scratch space and read state before touching the pipeline. An
+    // allocation failure must not leave color or depth writes disabled.
+    if (!fme_dr_scratch) fme_dr_scratch = gcalloc(1, 16);
+    if (!fme_dr_scratch) return;
+    uint32_t state[] = {device, 0x9au, fme_dr_scratch + 12}; // POINTSIZE
+    if ((int32_t)fx->call(getstate, 3, state) < 0) return;
+    uint32_t orig = rds32(state[2]);
+    if ((int32_t)fx->call(settex, 3, (uint32_t[]){device, 0, d3dtex}) < 0) return;
+    uint32_t off[] = {0, 0};
+    fx->call(0xb97de0u, 2, off); // SetZEnable
+    fx->call(0xb97e30u, 2, off); // SetZWriteEnable
+    fx->call(0xb98380u, 2, off); // SetColorWriteEnable
+    uint32_t hr = fx->call(draw, 5, (uint32_t[]){device, 1, 1, fme_dr_scratch, 12});
+    fx->call(0x4eced0u, 1, off); // RestoreColorWriteEnable
+    fx->call(0x714a60u, 1, off); // RestoreZWriteEnable
+    fx->call(0x714a40u, 1, off); // RestoreZEnable
+    if ((int32_t)hr < 0) return;
+    state[2] = 0x7fa05000u; // RESZ
+    fx->call(setstate, 3, state);
+    state[2] = orig;
+    fx->call(setstate, 3, state);
+}
+
+void fme_dr_render_dof(uint32_t thisp) {
+    (void)thisp;
+    fx->call(0xb6b790u, 0, NULL);   // BSRenderedTexture::StopOffscreen
+}
+
+void fme_dr_clear_depth(uint32_t effect) {
+    if (!ptr_ok(effect) || !fme_dr_intz) return;
+    uint32_t textures = rds32(effect + 0x2c);
+    uint32_t slot = ptr_ok(textures) ? rds32(textures + 4 * 4) : 0;
+    // Only detach our persistent texture. Vanilla handles borrowed RTs.
+    if (!ptr_ok(slot) || rds32(slot + 4) != fme_dr_intz) return;
+    fx->call_this(0x66b0d0u, slot + 4, 1, (uint32_t[]){0}); // NiPointer::operator=
+    wrs8(slot + 1, 0);
+    wrs32(slot + 8, 0);  // nearest
+    wrs32(slot + 12, 0); // clamp S and T
+}
+
+// ImageSpaceEffectDepthOfField::UpdateParams detour: run the original, then write DepthParams c2.
+// 0xB8A790 is ImageSpaceShaderParam::SetPixelConstants(index, a, b, c, d) (thiscall, ret 0x14).
+// The Depth Resolve reference requires LOD Flicker Fix (which makes the engine's depth reverse-Z),
+// and its formula viewZ = w / (d*z + y) with (near, far-near) is the reverse-Z linearisation. Under
+// the standard forward-Z projection (LODFlickerFix=0) the same formula needs (far, near-far).
+void fme_depth_params(float nearf, float farf, int reversed, float out[4]) {
+    out[0] = -100000000.0f;
+    out[1] = reversed ? nearf : farf;
+    out[2] = reversed ? farf - nearf : nearf - farf;
+    out[3] = nearf * farf;
+}
+uint32_t fme_dr_update_params(uint32_t thisp, uint32_t a2) {
+    fme_dr_in_update = 1;
+    uint32_t av = a2;
+    uint32_t r = fx->call_this(0xbd66c0u, thisp, 1, &av);
+    fme_dr_in_update = 0;
+    uint32_t arr = rds32(thisp + 0x1cu);
+    uint32_t param = arr ? rds32(arr + 8u) : 0;
+    uint32_t sg = rds32(0x11deb7cu);
+    uint32_t cam = sg ? rds32(sg + 0xacu) : 0;
+    if (param && cam) {
+        float nearf = rdsf(cam + 0xecu), farf = rdsf(cam + 0xf0u);
+        float f[4];
+        fme_depth_params(nearf, farf, fme_lod_flicker_fix, f);
+        uint32_t a6[5];
+        a6[0] = 2;
+        memcpy(&a6[1], f, 16);
+        fx->call_this(0xb8a790u, param, 5, a6);
+        if (fme_dr_trace_enabled()) {
+            static unsigned samples;
+            if (samples++ < 8)
+                fx->log("depth: ISDOF rev=%d near=%.4f far=%.4f c2=%.4f,%.4f,%.4f,%.4f",
+                        fme_lod_flicker_fix, nearf, farf, f[0], f[1], f[2], f[3]);
+        }
+    }
+    return r;
+}
+
+// PreResolveDepth skips both of its alternative alpha draws. Submit that
+// group once after the first snapshot, before vanilla copies the refraction
+// texture. Vanilla retains its water batches, release and second alpha group.
+void fme_dr_accum_entry(uint32_t acc) {
+    if (!ptr_ok(acc)) return;
+    if (rds8(acc + 0x38) && rds32(0x11f9438)) fme_dr_resolve_depth();
+    uint32_t alpha = !rds8(acc + 0x167);
+    if (fme_dr_trace_enabled() && rds8(acc + 0x38) && rds32(0x11f9438)) {
+        static int last = -1;
+        static unsigned transitions;
+        if (last != (int)alpha && transitions < 64) {
+            last = (int)alpha;
+            transitions++;
+            fx->log("depth: underwater=%u first_alpha=%u rev=%d intz=%d",
+                    !alpha, alpha, fme_lod_flicker_fix, fme_dr_intz != 0);
+        }
+    }
+    fx->call_this(0xb650c0u, acc, 1, &alpha);
+}
+
+void fme_dr_accum_post(uint32_t acc) {
+    if (ptr_ok(acc) && rds8(acc + 0x38) && rds32(0x11f9438)) fme_dr_resolve_depth();
+}
+
+// ---- Phase 5A: native Vanilla Plus Terrain (1.0.1) ---------------------------------------------
+// Port of the terrain part of Vanilla Plus Terrain 1.0.1: adds the land shader constants to
+// ShadowLightShader's pixel constant map, fills LandSpec/LandHeight/LandLODSpec per pass, turns
+// on EyePosition in the vertex-constant flags for the landscape passes, generates the 24-pointlight
+// landscape passes, and replaces ShadowLightShader::UpdateLights on landscape passes.
+int fme_vpt_guard;
+static uint32_t fme_vpt_landspec, fme_vpt_landheight, fme_vpt_lodspeccell;
+static uint32_t fme_vpt_plcolors, fme_vpt_plpositions, fme_vpt_plcount;
+static uint32_t fme_vpt_e_landspec, fme_vpt_e_landheight, fme_vpt_e_fogparams, fme_vpt_e_fogcolor;
+static uint32_t fme_vpt_e_lodspec, fme_vpt_e_plcolors, fme_vpt_e_plpositions, fme_vpt_e_plcount;
+static uint32_t fme_vpt_cambound, fme_vpt_lightbound, fme_vpt_lightiter;
+static unsigned fme_vpt_trace_lines, fme_vpt_max_pointlights, fme_vpt_max_lights;
+static int fme_vpt_trace_state = -1;
+
+#define FME_VPT_MAX_POINTLIGHTS 24u
+#define FME_VPT_TRACE_LIMIT 256u
+static uint64_t fme_vpt_trace_hist[FME_VPT_TRACE_LIMIT];
+static unsigned fme_vpt_trace_hist_n;
+
+static int fme_vpt_addr_ok(uint32_t p, uint32_t n) {
+    return p > 0x10000u && p < 0xff000000u && n <= 0xff000000u - p;
+}
+static float fme_vpt_finite_or(float v, float fallback) {
+    return isfinite(v) ? v : fallback;
+}
+static int fme_vpt_entry_ok(uint32_t e) {
+    return fme_vpt_addr_ok(e, 0x24u);
+}
+static void fme_vpt_entry_set(uint32_t e, int enabled, uint32_t regs) {
+    if (!fme_vpt_entry_ok(e)) return;
+    wrs8(e + 8u, enabled ? 1 : 0);
+    wrs32(e + 0x20u, regs);
+}
+static int fme_vpt_trace_on(void) {
+    if (fme_vpt_trace_state < 0) {
+        const char *v = getenv("FME_VPT_TRACE");
+        fme_vpt_trace_state = v && *v && strcmp(v, "0") != 0;
+    }
+    return fme_vpt_trace_state;
+}
+static uint64_t fme_vpt_sig_mix(uint64_t sig, uint32_t v) {
+    return (sig ^ v) * 1099511628211ULL;
+}
+static void fme_vpt_trace_event(uint64_t sig, const char *fmt, ...) {
+    if (!fme_vpt_trace_on() || fme_vpt_trace_lines >= FME_VPT_TRACE_LIMIT) return;
+    for (unsigned i = 0; i < fme_vpt_trace_hist_n; i++)
+        if (fme_vpt_trace_hist[i] == sig) return;
+    if (fme_vpt_trace_hist_n >= FME_VPT_TRACE_LIMIT) return;
+    fme_vpt_trace_hist[fme_vpt_trace_hist_n++] = sig;
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    fme_vpt_trace_lines++;
+    if (fx && fx->log) fx->log("vpt: %s", b);
+    else fprintf(stderr, "[fme] vpt: %s\n", b);
+}
+static uint32_t fme_vpt_scratch(uint32_t *pp, uint32_t n) {
+    if (!*pp) *pp = gcalloc(1, n);
+    return fme_vpt_addr_ok(*pp, n) ? *pp : 0;
+}
+static void fme_vpt_write4(uint32_t p, const float v[4]) {
+    if (!fme_vpt_addr_ok(p, 16u)) return;
+    for (uint32_t i = 0; i < 4; i++) wrf(p + 4u * i, v[i]);
+}
+// Clear the mod's point-light buffers/entries (0 lights, non-landscape passes, reinit). The count
+// constant stays enabled at zero, matching the initial terrain-shader state; colour/position arrays
+// are disabled and their register counts reset so a later pass cannot see the previous light set.
+static void fme_vpt_reset_pointlights(int disable_entries) {
+    if (fme_vpt_addr_ok(fme_vpt_plcount, 4u)) wrf(fme_vpt_plcount, 0.0f);
+    if (fme_vpt_addr_ok(fme_vpt_plcolors, FME_VPT_MAX_POINTLIGHTS * 16u)) {
+        for (uint32_t i = 0; i < FME_VPT_MAX_POINTLIGHTS * 16u; i += 4u) wrf(fme_vpt_plcolors + i, 0.0f);
+    }
+    if (fme_vpt_addr_ok(fme_vpt_plpositions, FME_VPT_MAX_POINTLIGHTS * 16u)) {
+        for (uint32_t i = 0; i < FME_VPT_MAX_POINTLIGHTS * 16u; i += 4u) wrf(fme_vpt_plpositions + i, 0.0f);
+    }
+    if (disable_entries) {
+        fme_vpt_entry_set(fme_vpt_e_plcolors, 0, 0);
+        fme_vpt_entry_set(fme_vpt_e_plpositions, 0, 0);
+    }
+    fme_vpt_entry_set(fme_vpt_e_plcount, 1, 1);
+}
+
+static int fme_vpt_isalpha(uint32_t tex) {
+    uint32_t rd = rds32(tex + 0x24u);
+    uint32_t fmt = rd ? rds32(rd + 0x18u) : 0;
+    return fmt == 5u || fmt == 6u || fmt == 1u;   // DXT3, DXT5, RGBA
+}
+
+static void fme_vpt_enable_eyepos(void) {
+    uint32_t p = 0x11fcc80u;   // ShadowLightShader::spVertexConstantFlags (uint32_t[?])
+    wrs32(p + 254u * 4u, rds32(p + 254u * 4u) | (1u << 10));
+    for (uint32_t i = 503; i < 561; i++) wrs32(p + i * 4u, rds32(p + i * 4u) | (1u << 10));
+}
+
+static void fme_vpt_add_entry(uint32_t map, const char *key, uint32_t flags, uint32_t reg,
+                              uint32_t count, uint32_t dsize, uint32_t stride, uint32_t data) {
+    uint32_t ks = gstrdup(key), vs = gstrdup("");
+    uint32_t a[10] = {ks, flags, 0, reg, count, vs, dsize, stride, data, 0};
+    fx->call_this(0xe81d70u, map, 10, a);
+    gfree(ks); gfree(vs);
+}
+static uint32_t fme_vpt_get_entry(uint32_t map, const char *key) {
+    uint32_t ks = gstrdup(key);
+    uint32_t e = fx->call_this(0xe82640u, map, 1, &ks);
+    gfree(ks);
+    return e;
+}
+
+static void fme_vpt_alloc_buffers(void) {
+    if (!fme_vpt_landspec) fme_vpt_landspec = gcalloc(1, 32);
+    if (!fme_vpt_landheight) fme_vpt_landheight = gcalloc(1, 32);
+    if (!fme_vpt_lodspeccell) fme_vpt_lodspeccell = gcalloc(1, 4);
+    if (!fme_vpt_plcolors) fme_vpt_plcolors = gcalloc(1, FME_VPT_MAX_POINTLIGHTS * 16u);
+    if (!fme_vpt_plpositions) fme_vpt_plpositions = gcalloc(1, FME_VPT_MAX_POINTLIGHTS * 16u);
+    if (!fme_vpt_plcount) fme_vpt_plcount = gcalloc(1, 4);
+    if (!fme_vpt_cambound) fme_vpt_cambound = gcalloc(1, 16);
+    if (!fme_vpt_lightbound) fme_vpt_lightbound = gcalloc(1, 16);
+    if (!fme_vpt_lightiter) fme_vpt_lightiter = gcalloc(1, 4);
+}
+
+// ShadowLightShader::InitShaderConstants (0xB7E430, vtable 0x10AF414). Run the original first, then
+// append the eight custom constant-map entries the mod installs. StandardFogParams/Color point at
+// the engine's FogProperties (0x11FA280 / +0x10).
+void fme_vpt_init_constants(uint32_t thisp) {
+    fme_vpt_guard = 1;
+    fx->call_this(0xb7e430u, thisp, 0, NULL);
+    fme_vpt_guard = 0;
+    if (!ptr_ok(thisp)) return;
+    uint32_t map = rds32(thisp + 0x30u);
+    if (!map) return;
+    fme_vpt_alloc_buffers();
+    fme_vpt_add_entry(map, "LandSpec", 0x10000004u, 32, 2, 4, 4, fme_vpt_landspec);
+    fme_vpt_add_entry(map, "LandHeight", 0x10000004u, 34, 2, 4, 4, fme_vpt_landheight);
+    fme_vpt_add_entry(map, "StandardFogParams", 0x10000004u, 36, 1, 4, 4, 0x11fa280u);
+    fme_vpt_add_entry(map, "StandardFogColor", 0x10000004u, 37, 1, 4, 4, 0x11fa290u);
+    fme_vpt_add_entry(map, "LandLODSpec", 0x10000004u, 38, 1, 4, 4, fme_vpt_lodspeccell);
+    fme_vpt_add_entry(map, "PointlightColors", 0x10000007u, 39, 24, 16, 4, fme_vpt_plcolors);
+    fme_vpt_add_entry(map, "PointlightPositions", 0x10000007u, 63, 24, 16, 4, fme_vpt_plpositions);
+    fme_vpt_add_entry(map, "PointlightCount", 0x10000004u, 88, 1, 4, 4, fme_vpt_plcount);
+    fme_vpt_e_landspec = fme_vpt_get_entry(map, "LandSpec");
+    fme_vpt_e_landheight = fme_vpt_get_entry(map, "LandHeight");
+    fme_vpt_e_fogparams = fme_vpt_get_entry(map, "StandardFogParams");
+    fme_vpt_e_fogcolor = fme_vpt_get_entry(map, "StandardFogColor");
+    fme_vpt_e_lodspec = fme_vpt_get_entry(map, "LandLODSpec");
+    fme_vpt_e_plcolors = fme_vpt_get_entry(map, "PointlightColors");
+    fme_vpt_e_plpositions = fme_vpt_get_entry(map, "PointlightPositions");
+    fme_vpt_e_plcount = fme_vpt_get_entry(map, "PointlightCount");
+    // Start from the single-sun state: PointlightCount stays enabled at zero, colour/position
+    // arrays disabled with zero register counts until a landscape pass uploads point lights.
+    fme_vpt_reset_pointlights(1);
+}
+
+// BSShaderPPLightingProperty::SetLandscapeSpecularExponents (0xB66640, ret 0x28). The engine lets
+// the mod capture the ten exponents; the per-texture values are then read in UpdateToggles.
+void fme_vpt_set_specular(uint32_t thisp, uint32_t sp) {
+    uint32_t ex = rds32(thisp + 0xc4u);
+    uint32_t n = rds16(thisp + 0xa8u);
+    if (!ex || n > 10) n = n > 10 ? 10 : n;
+    for (uint32_t i = 0; i < n; i++) wrs8(ex + i, (uint8_t)(rds32(sp + 4u + 4u * i) & 0xff));
+}
+
+// ShadowLightShader::UpdateToggles (0xB795B0, ret 0x18). Call the original, then enable the mod's
+// constants for the relevant terrain pass and fill their source buffers.
+uint32_t fme_vpt_update_toggles(uint32_t thisp, uint32_t sp) {
+    uint32_t a[6];
+    for (int i = 0; i < 6; i++) a[i] = rds32(sp + 4u + 4u * (uint32_t)i);
+    fme_vpt_guard = 1;
+    uint32_t r = fx->call_this(0xb795b0u, thisp, 6, a);
+    fme_vpt_guard = 0;
+    uint32_t rpt = a[0], prop = a[2], pass = a[4];
+    if (fme_vpt_e_landspec) wrs8(fme_vpt_e_landspec + 8u, 0);
+    if (fme_vpt_e_landheight) wrs8(fme_vpt_e_landheight + 8u, 0);
+    if (fme_vpt_e_fogparams) wrs8(fme_vpt_e_fogparams + 8u, 0);
+    if (fme_vpt_e_fogcolor) wrs8(fme_vpt_e_fogcolor + 8u, 0);
+    if (fme_vpt_e_lodspec) wrs8(fme_vpt_e_lodspec + 8u, 0);
+    if (rpt == 254u) {
+        int use = 0;
+        uint32_t arr = rds32(prop + 0xb0u);   // ppTextures[1]
+        uint32_t n = rds16(prop + 0xa8u);
+        for (uint32_t i = 0; arr && i < n; i++) {
+            uint32_t t = rds32(arr + 4u * i);
+            if (t) use |= fme_vpt_isalpha(t);
+        }
+        wrf(fme_vpt_lodspeccell, use ? 30.0f : 0.0f);
+        if (fme_vpt_e_lodspec) wrs8(fme_vpt_e_lodspec + 8u, 1);
+    } else if (rpt >= 503u && rpt <= 558u) {
+        uint32_t st = rds32(prop + 0xccu), ex = rds32(prop + 0xc4u);
+        uint32_t arr0 = rds32(prop + 0xacu);   // ppTextures[0]
+        for (uint32_t i = 0; i < 8; i++) {
+            int h = (st ? rds8(st + i) : 0) * (ex ? rds8(ex + i) : 0);
+            wrf(fme_vpt_landspec + 4u * i, (float)h);
+            uint32_t t = arr0 ? rds32(arr0 + 4u * i) : 0;
+            wrf(fme_vpt_landheight + 4u * i, t ? (float)fme_vpt_isalpha(t) : 0.0f);
+        }
+        if (fme_vpt_e_landspec) wrs8(fme_vpt_e_landspec + 8u, 1);
+        if (fme_vpt_e_landheight) wrs8(fme_vpt_e_landheight + 8u, 1);
+        if (fme_vpt_e_fogparams) wrs8(fme_vpt_e_fogparams + 8u, 1);
+        if (fme_vpt_e_fogcolor) wrs8(fme_vpt_e_fogcolor + 8u, 1);
+    } else if (rpt == 560u) {
+        uint32_t idx = rds8(pass + 0xbu);   // RenderPass::cCurrLandTexture
+        uint32_t arr = rds32(prop + 0xb0u);   // ppTextures[1]
+        uint32_t n = rds16(prop + 0xa8u);
+        uint32_t t = (arr && idx < n) ? rds32(arr + 4u * idx) : 0;
+        wrf(fme_vpt_lodspeccell, t ? (float)fme_vpt_isalpha(t) * 30.0f : 0.0f);
+        if (fme_vpt_e_lodspec) wrs8(fme_vpt_e_lodspec + 8u, 1);
+    }
+    return r;
+}
+
+// ShadowLightShader::LoadStagesAndPasses (0xB7A730) and Reinitialize (0xB78980): run the engine's
+// method and turn on EyePosition in the landscape vertex-constant flags afterwards.
+uint32_t fme_vpt_load_stages(uint32_t thisp) {
+    fme_vpt_guard = 1;
+    uint32_t r = fx->call_this(0xb7a730u, thisp, 0, NULL);
+    fme_vpt_guard = 0;
+    fme_vpt_enable_eyepos();
+    return r;
+}
+void fme_vpt_reinitialize(uint32_t thisp) {
+    fme_vpt_guard = 1;
+    fx->call_this(0xb78980u, thisp, 0, NULL);
+    fme_vpt_guard = 0;
+    fme_vpt_enable_eyepos();
+    fme_vpt_reset_pointlights(1);
+    if (fme_vpt_addr_ok(fme_vpt_cambound, 16u)) {
+        for (uint32_t i = 0; i < 3; i++) wrf(fme_vpt_cambound + 4u * i, 0.0f);
+        wrf(fme_vpt_cambound + 12u, 70.0f);
+    }
+}
+
+// ---- Phase 5A: Vanilla Plus Terrain pass generation and lighting --------------------------------
+// BSShaderPPLightingProperty::AddPasses (0xBDF790, ret 0x18). Capture the camera-bound sphere the
+// reference stores in BSShaderPPLightingProperty::kCameraBound before AddPass_Landscape sorts
+// lights toward it. Every AddPasses vtable entry points here.
+void fme_vpt_add_passes_capture(uint32_t thisp, uint32_t sp) {
+    (void)thisp;
+    if (!fme_vpt_addr_ok(sp, 0x1cu)) return;
+    uint32_t base = fme_vpt_scratch(&fme_vpt_cambound, 16u);
+    if (!base) return;
+    uint32_t acc = rds32(sp + 0x14u);   // BSShaderAccumulator*
+    uint32_t cam = fme_vpt_addr_ok(acc, 0xcu) ? rds32(acc + 8u) : 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (fme_vpt_addr_ok(cam, 0x98u)) {   // NiCamera::m_kWorld.m_Translate (+0x8c)
+        x = fme_vpt_finite_or(rdsf(cam + 0x8cu), 0.0f);
+        y = fme_vpt_finite_or(rdsf(cam + 0x90u), 0.0f);
+        z = fme_vpt_finite_or(rdsf(cam + 0x94u), 0.0f);
+    }
+    wrf(base, x);
+    wrf(base + 4u, y);
+    wrf(base + 8u, z);
+    wrf(base + 12u, 70.0f);
+}
+
+static uint32_t fme_vpt_geometry_shape(uint32_t geom) {
+    if (!fme_vpt_addr_ok(geom, 0x1cu)) return 0;
+    uint32_t parent = rds32(geom + 0x18u);
+    if (!fme_vpt_addr_ok(parent, 4u)) return 0;
+    uint32_t vt = rds32(parent);
+    if (!fme_vpt_addr_ok(vt, 0x18u)) return 0;
+    uint32_t fn = rds32(vt + 0x14u);   // NiObject::IsMultiBoundNode in the game's vtable
+    if (!fx || !fx->call_this || !fme_vpt_addr_ok(fn, 1u)) return 0;
+    uint32_t mbnode = fx->call_this(fn, parent, 0, NULL);
+    if (!fme_vpt_addr_ok(mbnode, 0xb0u)) return 0;
+    uint32_t mb = rds32(mbnode + 0xacu);
+    if (!fme_vpt_addr_ok(mb, 0x10u)) return 0;
+    uint32_t shape = rds32(mb + 0xcu);
+    return ptr_ok(shape) ? shape : 0;
+}
+
+static int fme_vpt_light_is_lit(uint32_t light) {
+    if (!fme_vpt_addr_ok(light, 0xe0u)) return 0;
+    float dim = rdsf(light + 0xc4u);
+    float r = rdsf(light + 0xd4u), g = rdsf(light + 0xd8u), b = rdsf(light + 0xdcu);
+    if (!isfinite(dim) || !isfinite(r) || !isfinite(g) || !isfinite(b)) return 0;
+    const float minv = 1.0f / 255.0f;
+    return r * dim > minv || g * dim > minv || b * dim > minv;
+}
+
+static int fme_vpt_light_in_bound(uint32_t light, uint32_t shape, uint32_t scratch) {
+    if (!shape) return 1;
+    if (!fme_vpt_addr_ok(light, 0xe4u) || !fme_vpt_addr_ok(scratch, 16u)) return 0;
+    float x = rdsf(light + 0x8cu), y = rdsf(light + 0x90u), z = rdsf(light + 0x94u);
+    float radius = rdsf(light + 0xe0u);
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(radius) || radius < 0.0f) return 0;
+    wrf(scratch, x);
+    wrf(scratch + 4u, y);
+    wrf(scratch + 8u, z);
+    wrf(scratch + 12u, radius);
+    uint32_t arg = scratch;
+    if (!fx || !fx->call_this) return 0;
+    return fx->call_this(0xc382b0u, shape, 1, &arg) != 0;
+}
+
+static uint32_t fme_vpt_last_pass(uint32_t arr) {
+    if (!fme_vpt_addr_ok(arr, 0x14u)) return 0;
+    uint32_t base = rds32(arr + 4u);   // RenderPassArray::m_pBase
+    uint32_t count = rds32(arr + 0x10u);   // RenderPassArray::uiPassCount
+    if (!count) return 0;
+    uint64_t bytes = (uint64_t)count * 4u;
+    if (bytes > 0xff000000u || !fme_vpt_addr_ok(base, (uint32_t)bytes)) return 0;
+    return rds32(base + 4u * (count - 1u));
+}
+
+// BSShaderPPLightingProperty::AddPass_Landscape (0xBDF3E0, ret 0x1c). Builds the terrain pass
+// with up to 24 lit, in-bound active non-shadow point lights and the LOD blend pass 560.
+// Returns 1 when handled (hook skips the original); 0 leaves the original path untouched.
+int fme_vpt_add_pass_landscape(uint32_t thisp, uint32_t sp) {
+    if (!fme_vpt_addr_ok(sp, 0x20u) || !fme_vpt_addr_ok(thisp, 0xccu)) return 0;
+    uint32_t geom = rds32(sp + 4u);
+    uint32_t sun = rds32(sp + 8u);
+    uint32_t pass_count_p = rds32(sp + 0xcu);
+    int add_pass = rds8(sp + 0x10u) != 0;
+    uint32_t enable_p = rds32(sp + 0x14u);
+    int canopy = rds8(sp + 0x1cu) != 0;
+    if (!fme_vpt_addr_ok(geom, 0x1cu) || !fme_vpt_addr_ok(pass_count_p, 2u)) return 0;
+    uint32_t arr = rds32(thisp + 0x3cu);   // BSShaderProperty::pRenderPassArray
+    if (add_pass && !fme_vpt_addr_ok(arr, 0x14u)) return 0;
+    if (!fx || !fx->call_this || (add_pass && !fx->call)) return 0;
+    uint32_t cambound = fme_vpt_scratch(&fme_vpt_cambound, 16u);
+    uint32_t lightbound = fme_vpt_scratch(&fme_vpt_lightbound, 16u);
+    uint32_t lightiter = fme_vpt_scratch(&fme_vpt_lightiter, 4u);
+    if (!cambound || !lightbound || !lightiter) return 0;
+
+    uint32_t cambound_arg = cambound;
+    fx->call_this(0xb70390u, thisp, 1, &cambound_arg);   // ResortLights(&kCameraBound)
+    uint32_t shape = fme_vpt_geometry_shape(geom);
+
+    uint32_t points[FME_VPT_MAX_POINTLIGHTS] = {0};
+    uint32_t used = 0, eligible = 0, guard = 0;
+    wrs32(lightiter, 0);
+    uint32_t light = fx->call_this(0xb70600u, thisp, 1, &lightiter);
+    while (light && used < FME_VPT_MAX_POINTLIGHTS && guard++ < 1024u) {
+        if (fme_vpt_addr_ok(light, 0xfcu)) {
+            uint32_t pLight = rds32(light + 0xf8u);
+            if (pLight && fme_vpt_light_is_lit(pLight) &&
+                fme_vpt_light_in_bound(pLight, shape, lightbound)) {
+                eligible++;
+                points[used++] = light;
+            }
+        }
+        if (used >= FME_VPT_MAX_POINTLIGHTS) break;
+        light = fx->call_this(0xb70700u, thisp, 1, &lightiter);
+    }
+
+    uint32_t usLandPassCount = rds16(thisp + 0xc8u);
+    // The engine's landscape texture loaders accept at most 7 diffuse layers
+    // (index 0 plus a 1..6 loop), so a landscape property carries a count of 0..6.
+    // Reference clamped to 7, which emits 561..566 for a 7-layer property; those
+    // numbers belong to unrelated engine passes. Keep the generated pass in the
+    // valid landscape range 503..558 (560 is the separate LOD blend pass).
+    uint32_t pass_count = usLandPassCount >= 6u ? 6u : usLandPassCount;
+    uint32_t flags1 = rds32(thisp + 0x24u);
+    uint32_t pass_num;
+    uint32_t uploaded = 0;
+    int lod_added = 0;
+    if (used) {
+        pass_num = 8u * pass_count + 505u + (canopy ? 1u : 0u);
+        if (used > 6u) pass_num += 2u;
+        if (used > 12u) pass_num += 2u;
+        if (add_pass) {
+            uint32_t aa[8] = {geom, pass_num, 1u, 0u, 0u, 0u, 0u, 0u};
+            fx->call_this(0xba9ee0u, arr, 8, aa);
+            uint32_t pPass = fme_vpt_last_pass(arr);
+            if (fme_vpt_addr_ok(pPass, 0x10u) && fx->call) {
+                uint32_t sl[27] = {0};
+                sl[0] = pPass;
+                sl[1] = (uint8_t)(1u + used);
+                sl[2] = sun;
+                for (uint32_t i = 0; i < FME_VPT_MAX_POINTLIGHTS; i++) sl[3u + i] = points[i];
+                fx->call(0xba8c50u, 27, sl);   // RenderPass::SetLights
+                uploaded = 1u + used;
+            }
+        } else {
+            wrs16(pass_count_p, (uint16_t)(rds16(pass_count_p) + 1u));
+        }
+    } else {
+        pass_num = 8u * pass_count + 503u + (canopy ? 1u : 0u);
+        if (add_pass) {
+            uint32_t aa[8] = {geom, pass_num, 1u, 1u, sun, 0u, 0u, 0u};
+            fx->call_this(0xba9ee0u, arr, 8, aa);
+            uploaded = 1u;
+        } else {
+            wrs16(pass_count_p, (uint16_t)(rds16(pass_count_p) + 1u));
+        }
+    }
+    if (fme_vpt_addr_ok(enable_p, 1u)) wrs8(enable_p, 0);
+    if (add_pass && rds8(0x11f94abu) && !(flags1 & 0x4000u)) {
+        uint32_t aa[8] = {geom, 560u, 0u, 1u, sun, 0u, 0u, 0u};
+        fx->call_this(0xba9ee0u, arr, 8, aa);
+        uint32_t pPass = fme_vpt_last_pass(arr);
+        if (fme_vpt_addr_ok(pPass, 0xcu)) wrs8(pPass + 0xbu, 9);
+        lod_added = 1;
+    } else {
+        wrs16(pass_count_p, (uint16_t)(rds16(pass_count_p) + 1u));
+    }
+    if (fme_vpt_trace_on()) {
+        uint64_t sig = 1469598103934665603ULL;
+        sig = fme_vpt_sig_mix(sig, 1u);
+        sig = fme_vpt_sig_mix(sig, pass_num);
+        sig = fme_vpt_sig_mix(sig, eligible);
+        sig = fme_vpt_sig_mix(sig, used);
+        sig = fme_vpt_sig_mix(sig, uploaded);
+        sig = fme_vpt_sig_mix(sig, canopy ? 1u : 0u);
+        sig = fme_vpt_sig_mix(sig, add_pass ? 1u : 0u);
+        sig = fme_vpt_sig_mix(sig, lod_added ? 1u : 0u);
+        fme_vpt_trace_event(sig,
+                            "addpass pass=%u eligible=%u selected=%u uploaded=%u points=%u canopy=%u add=%u lod=%u",
+                            pass_num, eligible, used, uploaded, used, canopy ? 1u : 0u,
+                            add_pass ? 1u : 0u, lod_added);
+    }
+    return 1;
+}
+
+// ShadowLightShader::UpdateLights call site (0xB7DBAC -> 0xB78A90). Landscape pass types
+// 503..558 get the native 24-pointlight implementation; all other passes fall back to the
+// original call after clearing the mod's stale pointlight state (LOD pass 560, etc).
+int fme_vpt_update_lights_call(uint32_t thisp, uint32_t sp) {
+    (void)thisp;
+    if (!fme_vpt_addr_ok(sp, 0x54u)) return 0;
+    uint32_t pass_type = rds32(sp + 0x4cu);
+    if (pass_type < 503u || pass_type > 558u) {
+        fme_vpt_reset_pointlights(1);
+        if (fme_vpt_trace_on()) {
+            uint64_t sig = 1469598103934665603ULL;
+            sig = fme_vpt_sig_mix(sig, 2u);
+            sig = fme_vpt_sig_mix(sig, pass_type);
+            fme_vpt_trace_event(sig, "update path=original pass=%u points=0", pass_type);
+        }
+        return 0;
+    }
+    uint32_t prop = rds32(sp);
+    uint32_t pass = rds32(sp + 4u);
+    uint32_t transform = rds32(sp + 0x48u);
+    if (!fme_vpt_addr_ok(prop, 0x70u) || !fme_vpt_addr_ok(pass, 0x10u) ||
+        !fme_vpt_addr_ok(transform, 0x34u)) {
+        return 0;
+    }
+
+    float m[16];
+    for (uint32_t i = 0; i < 16; i++) m[i] = rdsf(sp + 8u + 4u * i);
+    uint32_t num_lights = rds8(pass + 9u);
+    uint32_t scenes = rds32(pass + 0xcu);
+    if (num_lights && !fme_vpt_addr_ok(scenes, num_lights * 4u)) {
+        num_lights = 0;
+        scenes = 0;
+    }
+    uint32_t scene_node = rds32(0x11f91c8u);
+    float off_x = 0.0f, off_y = 0.0f, off_z = 0.0f;
+    if (fme_vpt_addr_ok(scene_node, 0x1f0u)) {
+        off_x = fme_vpt_finite_or(rdsf(scene_node + 0x1e4u), 0.0f);
+        off_y = fme_vpt_finite_or(rdsf(scene_node + 0x1e8u), 0.0f);
+        off_z = fme_vpt_finite_or(rdsf(scene_node + 0x1ecu), 0.0f);
+    }
+    int hdr = rds8(0x11f941eu) != 0;
+    int interior = rds8(0x11f9427u) != 0;
+    float forced = fme_vpt_finite_or(rdsf(prop + 0x6cu), 1.0f);
+    float sun_dim = fme_vpt_finite_or(rdsf(0x11f9190u), 1.0f);
+    float magic = fme_vpt_finite_or(rdsf(0x11f947cu), 0.0f);
+    float scale = rdsf(transform + 0x30u);
+    int can_points = fme_vpt_addr_ok(fme_vpt_plcolors, FME_VPT_MAX_POINTLIGHTS * 16u) &&
+                     fme_vpt_addr_ok(fme_vpt_plpositions, FME_VPT_MAX_POINTLIGHTS * 16u) &&
+                     fme_vpt_addr_ok(fme_vpt_plcount, 4u);
+
+    float pcol[FME_VPT_MAX_POINTLIGHTS][4];
+    float ppos[FME_VPT_MAX_POINTLIGHTS][4];
+    memset(pcol, 0, sizeof pcol);
+    memset(ppos, 0, sizeof ppos);
+    float sun_pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float sun_col[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sun_amb[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    uint32_t eligible = 0, selected = 0, point_count = 0;
+    int sun_found = 0;
+
+    uint32_t idx = 0;
+    while (idx < num_lights && point_count < FME_VPT_MAX_POINTLIGHTS) {
+        uint32_t scene_light = scenes ? rds32(scenes + 4u * idx) : 0;
+        if (!fme_vpt_addr_ok(scene_light, 0xfcu)) {
+            idx++;
+            continue;
+        }
+        uint32_t pLight = rds32(scene_light + 0xf8u);
+        if (!fme_vpt_addr_ok(pLight, 0xfcu) || rds8(scene_light + 0xf5u)) {
+            idx++;
+            continue;
+        }
+        eligible++;
+        int is_point = rds8(scene_light + 0xf4u) != 0;
+        float fLod = rdsf(scene_light + 0xd0u);
+        float fFade = rdsf(scene_light + 0xd4u);
+        float dimmer = rdsf(pLight + 0xc4u);
+        float diff_r = rdsf(pLight + 0xd4u), diff_g = rdsf(pLight + 0xd8u),
+              diff_b = rdsf(pLight + 0xdcu);
+        if (!isfinite(fLod) || !isfinite(fFade) || !isfinite(dimmer) ||
+            !isfinite(diff_r) || !isfinite(diff_g) || !isfinite(diff_b)) {
+            idx++;
+            continue;
+        }
+        if (is_point) {
+            if (!can_points) {
+                idx++;
+                continue;
+            }
+            float tx = rdsf(pLight + 0x8cu), ty = rdsf(pLight + 0x90u),
+                  tz = rdsf(pLight + 0x94u);
+            float radius = rdsf(pLight + 0xe0u);
+            if (!isfinite(tx) || !isfinite(ty) || !isfinite(tz) || !isfinite(radius) ||
+                radius < 0.0f || !isfinite(scale) || !(scale > 0.0f)) {
+                idx++;
+                continue;
+            }
+            float px = tx + off_x, py = ty + off_y, pz = tz + off_z;
+            if (!isfinite(px) || !isfinite(py) || !isfinite(pz)) {
+                idx++;
+                continue;
+            }
+            float rx = px * m[0] + py * m[4] + pz * m[8] + m[12];
+            float ry = px * m[1] + py * m[5] + pz * m[9] + m[13];
+            float rz = px * m[2] + py * m[6] + pz * m[10] + m[14];
+            float rw = px * m[3] + py * m[7] + pz * m[11] + m[15];
+            if (!isfinite(rx) || !isfinite(ry) || !isfinite(rz) || !isfinite(rw) || rw == 0.0f) {
+                idx++;
+                continue;
+            }
+            rx /= rw;
+            ry /= rw;
+            rz /= rw;
+            float w = radius / scale;
+            if (!isfinite(rx) || !isfinite(ry) || !isfinite(rz) || !isfinite(w)) {
+                idx++;
+                continue;
+            }
+            float fDim = dimmer;
+            if (!hdr && fDim > 1.0f) fDim = 1.0f;
+            fDim *= forced;
+            fDim *= fLod;
+            if (!isfinite(fDim)) {
+                idx++;
+                continue;
+            }
+            if (forced < 1.0f) fDim = 0.0f;
+            float cr = diff_r * fDim, cg = diff_g * fDim, cb = diff_b * fDim;
+            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb)) {
+                idx++;
+                continue;
+            }
+            ppos[point_count][0] = rx;
+            ppos[point_count][1] = ry;
+            ppos[point_count][2] = rz;
+            ppos[point_count][3] = w;
+            pcol[point_count][0] = cr;
+            pcol[point_count][1] = cg;
+            pcol[point_count][2] = cb;
+            pcol[point_count][3] = fFade;
+            point_count++;
+            selected++;
+        } else {
+            float dx = rdsf(pLight + 0xf0u), dy = rdsf(pLight + 0xf4u),
+                  dz = rdsf(pLight + 0xf8u);
+            if (!isfinite(dx) || !isfinite(dy) || !isfinite(dz)) {
+                idx++;
+                continue;
+            }
+            float len2 = dx * dx + dy * dy + dz * dz;
+            if (!isfinite(len2) || len2 <= 0.0f) {
+                idx++;
+                continue;
+            }
+            float len = sqrtf(len2);
+            if (!isfinite(len) || len <= 1e-20f) {
+                idx++;
+                continue;
+            }
+            dx = -dx / len;
+            dy = -dy / len;
+            dz = -dz / len;
+            float tx = dx * m[0] + dy * m[4] + dz * m[8];
+            float ty = dx * m[1] + dy * m[5] + dz * m[9];
+            float tz = dx * m[2] + dy * m[6] + dz * m[10];
+            len2 = tx * tx + ty * ty + tz * tz;
+            if (!isfinite(len2) || len2 <= 0.0f) {
+                idx++;
+                continue;
+            }
+            len = sqrtf(len2);
+            if (!isfinite(len) || len <= 1e-20f) {
+                idx++;
+                continue;
+            }
+            dx = tx / len;
+            dy = ty / len;
+            dz = tz / len;
+            float fDim = dimmer;
+            if (!hdr && fDim > 1.0f) fDim = 1.0f;
+            fDim *= forced;
+            fDim *= fLod;
+            if (!isfinite(fDim)) {
+                idx++;
+                continue;
+            }
+            if (hdr && !interior) {
+                fDim *= sun_dim;
+                if (!isfinite(fDim)) {
+                    idx++;
+                    continue;
+                }
+            }
+            float cr = diff_r * fDim, cg = diff_g * fDim, cb = diff_b * fDim;
+            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb)) {
+                idx++;
+                continue;
+            }
+            float ar = rdsf(pLight + 0xc8u), ag = rdsf(pLight + 0xccu),
+                  ab = rdsf(pLight + 0xd0u);
+            if (!isfinite(ar) || !isfinite(ag) || !isfinite(ab)) {
+                idx++;
+                continue;
+            }
+            float aDim = dimmer;
+            if (!hdr && aDim > 1.0f) aDim = 1.0f;
+            ar *= aDim;
+            ag *= aDim;
+            ab *= aDim;
+            if (!isfinite(ar) || !isfinite(ag) || !isfinite(ab)) {
+                idx++;
+                continue;
+            }
+            if (magic > 0.0f) {
+                double lumD = (double)ar * 0.33 + (double)ag * 0.34 + (double)ab + 0.33;
+                float lum = (float)lumD;
+                if (!isfinite(lum)) {
+                    idx++;
+                    continue;
+                }
+                if (lum > 0.0f) {
+                    float mult = 1.0f;
+                    if (lum <= magic) mult = magic / lum;
+                    if (!isfinite(mult)) {
+                        idx++;
+                        continue;
+                    }
+                    ar = (ar + 0.1f) * mult;
+                    ag = (ag + 0.1f) * mult;
+                    ab = (ab + 0.1f) * mult;
+                } else {
+                    ar = ag = ab = magic;
+                }
+                if (!isfinite(ar) || !isfinite(ag) || !isfinite(ab)) {
+                    idx++;
+                    continue;
+                }
+            }
+            ar *= forced;
+            ag *= forced;
+            ab *= forced;
+            if (!isfinite(ar) || !isfinite(ag) || !isfinite(ab)) {
+                idx++;
+                continue;
+            }
+            sun_pos[0] = dx;
+            sun_pos[1] = dy;
+            sun_pos[2] = dz;
+            sun_pos[3] = 1.0f;
+            sun_col[0] = cr;
+            sun_col[1] = cg;
+            sun_col[2] = cb;
+            sun_col[3] = fFade;
+            sun_amb[0] = ar;
+            sun_amb[1] = ag;
+            sun_amb[2] = ab;
+            sun_amb[3] = 1.0f;
+            sun_found = 1;
+            selected++;
+        }
+        idx++;
+    }
+
+    if (can_points) {
+        wrf(fme_vpt_plcount, (float)point_count);
+        for (uint32_t i = 0; i < FME_VPT_MAX_POINTLIGHTS; i++) {
+            fme_vpt_write4(fme_vpt_plcolors + 16u * i, pcol[i]);
+            fme_vpt_write4(fme_vpt_plpositions + 16u * i, ppos[i]);
+        }
+    }
+    if (sun_found) {
+        fme_vpt_write4(0x11fd9a8u, sun_pos);   // ShadowLightShader::GetLightPositions()[0]
+        fme_vpt_write4(0x11fa0d0u, sun_col);   // ShadowLightShader::GetLightColors()[0]
+        fme_vpt_write4(0x11fa0c0u, sun_amb);   // ShadowLightShader::GetAmbientColor()[0]
+    }
+
+    uint32_t e2 = rds32(0x11fec30u + 8u);      // pixel constant map entry 2
+    uint32_t e7 = rds32(0x11fec30u + 0x1cu);   // pixel constant map entry 7
+    uint32_t pix2 = fme_vpt_entry_ok(e2) ? rds8(e2 + 8u) : 0u;
+    uint32_t pix7 = fme_vpt_entry_ok(e7) ? rds8(e7 + 8u) : 0u;
+    if (fme_vpt_entry_ok(e2)) wrs32(e2 + 0x20u, sun_found ? 1u : 0u);
+    if (fme_vpt_entry_ok(e7)) wrs32(e7 + 0x20u, sun_found ? 1u : 0u);
+    if (fme_vpt_entry_ok(e2) && pix2 && fme_vpt_entry_ok(fme_vpt_e_plcolors))
+        fme_vpt_entry_set(fme_vpt_e_plcolors, 1, point_count);
+    else
+        fme_vpt_entry_set(fme_vpt_e_plcolors, 0, 0);
+    // The terrain pixel shaders declare PointlightPositions without the engine's standard
+    // PSLightPosition (entry 7), so either lighting entry being active means positions are used.
+    if ((pix2 || pix7) && fme_vpt_entry_ok(fme_vpt_e_plpositions))
+        fme_vpt_entry_set(fme_vpt_e_plpositions, 1, point_count);
+    else
+        fme_vpt_entry_set(fme_vpt_e_plpositions, 0, 0);
+    fme_vpt_entry_set(fme_vpt_e_plcount, 1, 1);
+
+    uint32_t uploaded = point_count + (sun_found ? 1u : 0u);
+    if (point_count > fme_vpt_max_pointlights) fme_vpt_max_pointlights = point_count;
+    if (uploaded > fme_vpt_max_lights) fme_vpt_max_lights = uploaded;
+    if (fme_vpt_trace_on()) {
+        uint32_t e2_reg = fme_vpt_entry_ok(e2) ? rds32(e2 + 0x20u) : 0u;
+        uint32_t e7_reg = fme_vpt_entry_ok(e7) ? rds32(e7 + 0x20u) : 0u;
+        uint32_t c_en = fme_vpt_entry_ok(fme_vpt_e_plcolors) ? rds8(fme_vpt_e_plcolors + 8u) : 0u;
+        uint32_t c_reg = fme_vpt_entry_ok(fme_vpt_e_plcolors) ? rds32(fme_vpt_e_plcolors + 0x20u) : 0u;
+        uint32_t p_en = fme_vpt_entry_ok(fme_vpt_e_plpositions) ? rds8(fme_vpt_e_plpositions + 8u) : 0u;
+        uint32_t p_reg = fme_vpt_entry_ok(fme_vpt_e_plpositions) ? rds32(fme_vpt_e_plpositions + 0x20u) : 0u;
+        uint64_t sig = 1469598103934665603ULL;
+        sig = fme_vpt_sig_mix(sig, 3u);
+        sig = fme_vpt_sig_mix(sig, pass_type);
+        sig = fme_vpt_sig_mix(sig, eligible);
+        sig = fme_vpt_sig_mix(sig, selected);
+        sig = fme_vpt_sig_mix(sig, uploaded);
+        sig = fme_vpt_sig_mix(sig, point_count);
+        sig = fme_vpt_sig_mix(sig, sun_found ? 1u : 0u);
+        sig = fme_vpt_sig_mix(sig, e2_reg);
+        sig = fme_vpt_sig_mix(sig, e7_reg);
+        sig = fme_vpt_sig_mix(sig, (c_en << 16) | c_reg);
+        sig = fme_vpt_sig_mix(sig, (p_en << 16) | p_reg);
+        sig = fme_vpt_sig_mix(sig, fme_vpt_max_pointlights);
+        sig = fme_vpt_sig_mix(sig, fme_vpt_max_lights);
+        fme_vpt_trace_event(sig,
+                            "update path=native pass=%u eligible=%u selected=%u uploaded=%u points=%u sun=%u "
+                            "regs2=%u regs7=%u colors=%u/%u positions=%u/%u count=%u max_points=%u max_lights=%u",
+                            pass_type, eligible, selected, uploaded, point_count, sun_found ? 1u : 0u,
+                            e2_reg, e7_reg, c_en, c_reg, p_en, p_reg, point_count,
+                            fme_vpt_max_pointlights, fme_vpt_max_lights);
+    }
+    return 1;
+}
+
+// ---- Phase 5A: native Vanilla Plus Particles (1.0.3) -----------------------------------------
+// Port of Vanilla Plus Particles: particle vertex declarations gain TEXCOORD1 (size and optional
+// texture index), the stream stride/locks follow the larger layout, the three packing routines
+// fill the new vertex format, and BSShaderNoLighting loads five soft pixel shader variants that
+// sample the resolved scene depth from ImageSpaceManager.
+#define FME_VPP_SOFT_COUNT 5u
+#define FME_VPP_TRACE_LIMIT 256u
+int fme_vpp_guard;
+static uint32_t fme_vpp_soft_ps[FME_VPP_SOFT_COUNT];
+static uint32_t fme_vpp_decl_elems, fme_vpp_decl_out;
+static uint32_t fme_vpp_vsconst_buf, fme_vpp_psconst_buf;
+static uint32_t fme_vpp_stage_slot;
+static uint32_t fme_vpp_extra_slot;
+static uint32_t fme_vpp_name_guest[FME_VPP_SOFT_COUNT];
+static _Thread_local int fme_vpp_last_tex_indices;
+static unsigned fme_vpp_trace_lines, fme_vpp_trace_hist_n;
+static int fme_vpp_trace_state = -1;
+static uint64_t fme_vpp_trace_hist[FME_VPP_TRACE_LIMIT];
+static const char *const fme_vpp_soft_names[FME_VPP_SOFT_COUNT] = {
+    "NOLIGHTTEXSOFT.pso",
+    "NOLIGHTVCONLYSOFT.pso",
+    "NOLIGHTTEXVCSOFT.pso",
+    "NOLIGHTTEXVCPMASOFT.pso",
+    "NOLIGHTMATSOFT.pso",
+};
+
+static int fme_vpp_ok(uint32_t p, uint32_t n) {
+    return p > 0x10000u && p < 0xff000000u && n <= 0xff000000u - p;
+}
+static float fme_vpp_finite_or(float v, float fallback) {
+    return isfinite(v) ? v : fallback;
+}
+static uint32_t fme_vpp_guest_word(uint32_t *slot, uint32_t n) {
+    if (!*slot) *slot = gcalloc(1, n);
+    return *slot && *slot < 0xff000000u && n <= 0xff000000u - *slot ? *slot : 0;
+}
+static int fme_vpp_trace_on(void) {
+    if (fme_vpp_trace_state < 0) {
+        const char *v = getenv("FME_VPP_TRACE");
+        fme_vpp_trace_state = v && *v && strcmp(v, "0") != 0;
+    }
+    return fme_vpp_trace_state;
+}
+static uint64_t fme_vpp_sig_mix(uint64_t sig, uint32_t v) {
+    return (sig ^ v) * 1099511628211ULL;
+}
+static void fme_vpp_trace(uint32_t kind, uint32_t a, uint32_t b, const char *fmt, ...) {
+    if (!fme_vpp_trace_on() || fme_vpp_trace_lines >= FME_VPP_TRACE_LIMIT) return;
+    uint64_t sig = fme_vpp_sig_mix(fme_vpp_sig_mix(1469598103934665603ULL, kind), a);
+    sig = fme_vpp_sig_mix(sig, b);
+    for (unsigned i = 0; i < fme_vpp_trace_hist_n; i++)
+        if (fme_vpp_trace_hist[i] == sig) return;
+    if (fme_vpp_trace_hist_n >= FME_VPP_TRACE_LIMIT) return;
+    fme_vpp_trace_hist[fme_vpp_trace_hist_n++] = sig;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    fme_vpp_trace_lines++;
+    if (fx && fx->log) fx->log("vpp: %s", buf);
+    else fprintf(stderr, "[fme] vpp: %s\n", buf);
+}
+
+// ---- Vertex declarations and stride/lock adjustments -------------------------------
+static void fme_vpp_decl_write(uint32_t at, uint16_t stream, uint16_t offset, uint8_t type,
+                               uint8_t method, uint8_t usage, uint8_t usage_index) {
+    wrs16(at, stream);
+    wrs16(at + 2u, offset);
+    wrs8(at + 4u, type);
+    wrs8(at + 5u, method);
+    wrs8(at + 6u, usage);
+    wrs8(at + 7u, usage_index);
+}
+static void fme_vpp_decl_fill(int with_texture_index) {
+    const uint32_t base = fme_vpp_decl_elems;
+    fme_vpp_decl_write(base + 0u, 0, 0, 2, 0, 0, 0);   // POSITION, FLOAT3
+    fme_vpp_decl_write(base + 8u, 0, 12, 2, 0, 3, 0);  // NORMAL, FLOAT3
+    // Packed ARGB needs D3DDECLTYPE_D3DCOLOR (normalized BGRA). UBYTE4 (5)
+    // would pass 0..255 to the shader and overexpose additive effects.
+    fme_vpp_decl_write(base + 16u, 0, 24, 4, 0, 10, 0);
+    fme_vpp_decl_write(base + 24u, 0, 28, 1, 0, 5, 0); // TEXCOORD0, FLOAT2
+    if (with_texture_index)
+        fme_vpp_decl_write(base + 32u, 0, 36, 1, 0, 5, 1); // TEXCOORD1, FLOAT2 (size, index)
+    else
+        fme_vpp_decl_write(base + 32u, 0, 36, 0, 0, 5, 1); // TEXCOORD1, FLOAT1 (size)
+    fme_vpp_decl_write(base + 40u, 0xff, 0, 0x11, 0, 0, 0); // D3DDECL_END
+}
+static uint32_t fme_vpp_get_decl(uint32_t renderer, uint32_t field, int with_texture_index) {
+    if (with_texture_index) fme_vpp_last_tex_indices = 1;
+    else fme_vpp_last_tex_indices = 0;
+    if (!ptr_ok(renderer) || !fx || !fx->call) return 0;
+    uint32_t cached = rds32(renderer + field);
+    if (cached) return cached;
+    uint32_t device = rds32(renderer + 0x288u);
+    if (!ptr_ok(device)) return 0;
+    uint32_t els = fme_vpp_guest_word(&fme_vpp_decl_elems, 48u);
+    uint32_t out = fme_vpp_guest_word(&fme_vpp_decl_out, 4u);
+    if (!els || !out) return 0;
+    fme_vpp_decl_fill(with_texture_index);
+    wrs32(out, 0);
+    uint32_t vt = rds32(device);
+    uint32_t fn = vt ? rds32(vt + 0x158u) : 0;   // IDirect3DDevice9::CreateVertexDeclaration
+    if (!fn) return 0;
+    uint32_t a[3] = {device, els, out};
+    uint32_t hr = fx->call(fn, 3, a);
+    if ((int32_t)hr < 0) {
+        wrs32(renderer + field, 0);
+        fme_vpp_trace(1, (uint32_t)with_texture_index, 0, "decl kind=%d ok=0", with_texture_index);
+        return 0;
+    }
+    uint32_t decl = rds32(out);
+    wrs32(renderer + field, decl);
+    fme_vpp_trace(1, (uint32_t)with_texture_index, 0, "decl kind=%d ok=%d", with_texture_index, decl != 0);
+    return decl;
+}
+uint32_t fme_vpp_get_decl_particles(uint32_t renderer) {
+    return fme_vpp_get_decl(renderer, 0x284u, 1);
+}
+uint32_t fme_vpp_get_decl_subtex(uint32_t renderer) {
+    return fme_vpp_get_decl(renderer, 0x280u, 0);
+}
+int fme_vpp_stride_set(uint32_t p, uint32_t v) {
+    if (!fme_vp_particles || !fme_vpp_ok(p, 4u)) return 0;
+    wrs32(p, v);
+    return 1;
+}
+
+// ---- Packing -------------------------------------------------------------------------------
+static uint32_t fme_vpp_pack_color(uint32_t color_addr, int has_color) {
+    if (!has_color) return 0xffffffffu;
+    float r = fme_vpp_finite_or(rdsf(color_addr) * 255.0f, 255.0f);
+    float g = fme_vpp_finite_or(rdsf(color_addr + 4u) * 255.0f, 255.0f);
+    float b = fme_vpp_finite_or(rdsf(color_addr + 8u) * 255.0f, 255.0f);
+    float a = fme_vpp_finite_or(rdsf(color_addr + 12u) * 255.0f, 255.0f);
+    uint8_t cr = (uint8_t)(r < 0.0f ? 0.0f : r > 255.0f ? 255.0f : r);
+    uint8_t cg = (uint8_t)(g < 0.0f ? 0.0f : g > 255.0f ? 255.0f : g);
+    uint8_t cb = (uint8_t)(b < 0.0f ? 0.0f : b > 255.0f ? 255.0f : b);
+    uint8_t ca = (uint8_t)(a < 0.0f ? 0.0f : a > 255.0f ? 255.0f : a);
+    return ((uint32_t)ca << 24) | ((uint32_t)cr << 16) | ((uint32_t)cg << 8) | (uint32_t)cb;
+}
+static void fme_vpp_write_point_vertex(uint32_t dst, const float pos[3], const float normal[3],
+                                       uint32_t color, float u, float v, float size,
+                                       float tex_index, int with_index) {
+    wrf(dst + 0u, pos[0]);
+    wrf(dst + 4u, pos[1]);
+    wrf(dst + 8u, pos[2]);
+    wrf(dst + 12u, normal[0]);
+    wrf(dst + 16u, normal[1]);
+    wrf(dst + 20u, normal[2]);
+    wrs32(dst + 24u, color);
+    wrf(dst + 28u, u);
+    wrf(dst + 32u, v);
+    wrf(dst + 36u, size);
+    if (with_index) wrf(dst + 40u, tex_index);
+}
+static void fme_vpp_camera(uint32_t renderer, float right[3], float up[3], float normal[3]) {
+    right[0] = fme_vpp_finite_or(rdsf(renderer + 0x64cu), 0.0f);
+    right[1] = fme_vpp_finite_or(rdsf(renderer + 0x650u), 0.0f);
+    right[2] = fme_vpp_finite_or(rdsf(renderer + 0x654u), 0.0f);
+    up[0] = fme_vpp_finite_or(rdsf(renderer + 0x658u), 0.0f);
+    up[1] = fme_vpp_finite_or(rdsf(renderer + 0x65cu), 0.0f);
+    up[2] = fme_vpp_finite_or(rdsf(renderer + 0x660u), 0.0f);
+    normal[0] = right[1] * up[2] - right[2] * up[1];
+    normal[1] = right[2] * up[0] - right[0] * up[2];
+    normal[2] = right[0] * up[1] - right[1] * up[0];
+}
+static int fme_vpp_pack_points_common(uint32_t renderer, uint32_t sp, int with_index) {
+    if (!fme_vp_particles || !ptr_ok(renderer) || !fx) return 0;
+    uint32_t nargs = with_index ? 8u : 7u;
+    uint32_t dst = rds32(sp + 4u), positions = rds32(sp + 8u), colors = rds32(sp + 12u);
+    uint32_t radii = rds32(sp + 16u), sizes = rds32(sp + 20u), angles = rds32(sp + 24u);
+    uint32_t texindices = with_index ? rds32(sp + 28u) : 0u;
+    uint16_t count = (uint16_t)rds16(sp + 4u * nargs);
+    uint32_t stride = with_index ? 44u : 40u;
+    if (!count) {
+        fme_vpp_trace(2, (uint32_t)with_index, 0, "pack points mode=%d count=0", with_index);
+        return 1;
+    }
+    uint32_t vertex_bytes = (uint32_t)count * 4u * stride;
+    if (!fme_vpp_ok(positions, (uint32_t)count * 12u) || !fme_vpp_ok(radii, (uint32_t)count * 4u) ||
+        !fme_vpp_ok(sizes, (uint32_t)count * 4u) ||
+        (colors && !fme_vpp_ok(colors, (uint32_t)count * 16u)) ||
+        (angles && !fme_vpp_ok(angles, (uint32_t)count * 4u)) ||
+        (with_index && texindices && !fme_vpp_ok(texindices, count)))
+        return 0;
+    if (!fme_vpp_ok(dst, vertex_bytes)) return 0;
+    float right[3], up[3], normal[3];
+    fme_vpp_camera(renderer, right, up, normal);
+    uint32_t out = dst;
+    for (uint32_t i = 0; i < count; i++) {
+        float px = rdsf(positions + 12u * i), py = rdsf(positions + 12u * i + 4u),
+              pz = rdsf(positions + 12u * i + 8u);
+        float size = rdsf(radii + 4u * i) * rdsf(sizes + 4u * i);
+        uint32_t color = colors ? fme_vpp_pack_color(colors + 16u * i, 1) : 0xffffffffu;
+        float tex_index = -1.0f;
+        if (with_index && texindices) tex_index = (float)rds8(texindices + i);
+        float right_rot = 1.0f, up_rot = 1.0f;
+        if (angles) {
+            double angle = (double)rdsf(angles + 4u * i);
+            float sn = (float)sin(angle), cs = (float)cos(angle);
+            right_rot = sn + cs;
+            up_rot = cs - sn;
+        }
+        float kx = (right[0] * right_rot + up[0] * up_rot) * size;
+        float ky = (right[1] * right_rot + up[1] * up_rot) * size;
+        float kz = (right[2] * right_rot + up[2] * up_rot) * size;
+        float ux = (up[0] * right_rot - right[0] * up_rot) * size;
+        float uy = (up[1] * right_rot - right[1] * up_rot) * size;
+        float uz = (up[2] * right_rot - right[2] * up_rot) * size;
+        float p[3];
+        p[0] = px - kx; p[1] = py - ky; p[2] = pz - kz;
+        fme_vpp_write_point_vertex(out, p, normal, color, 0.0f, 1.0f, size, tex_index, with_index);
+        out += stride;
+        p[0] = px - ux; p[1] = py - uy; p[2] = pz - uz;
+        fme_vpp_write_point_vertex(out, p, normal, color, 1.0f, 1.0f, size, tex_index, with_index);
+        out += stride;
+        p[0] = px + kx; p[1] = py + ky; p[2] = pz + kz;
+        fme_vpp_write_point_vertex(out, p, normal, color, 1.0f, 0.0f, size, tex_index, with_index);
+        out += stride;
+        p[0] = px + ux; p[1] = py + uy; p[2] = pz + uz;
+        fme_vpp_write_point_vertex(out, p, normal, color, 0.0f, 0.0f, size, tex_index, with_index);
+        out += stride;
+    }
+    fme_vpp_trace(2, (uint32_t)with_index, 0, "pack points mode=%d count=%u stride=%u",
+                  with_index, (unsigned)count, (unsigned)stride);
+    return 1;
+}
+void fme_vpp_pack_points(uint32_t renderer, uint32_t sp) {
+    fme_vpp_pack_points_common(renderer, sp, 1);
+}
+void fme_vpp_pack_points_subtex(uint32_t renderer, uint32_t sp) {
+    fme_vpp_pack_points_common(renderer, sp, 0);
+}
+
+// BSStripPSysData::VertexData packing with the extended size/texture index TEXCOORD1.
+struct FmeVppStripPoint {
+    float point[3];       // +0x00
+    float vertex[4][3];   // +0x0c
+    float dir[3];         // +0x3c
+    float normal[2][3];   // +0x48
+    float velocity[3];    // +0x60
+    float color[4];       // +0x6c
+    float size;           // +0x7c
+    float radii;          // +0x80
+};
+struct FmeVppStrip {
+    uint32_t point_list;  // +0x00
+    uint16_t point_count; // +0x04
+    uint16_t highest;     // +0x06
+    uint32_t max8;        // +0x08
+    uint32_t max_c;       // +0x0c
+    uint16_t max_points;  // +0x10
+    uint16_t pad;         // +0x12
+    int32_t first_index;  // +0x14
+    int32_t last_index;   // +0x18
+    float last_time;      // +0x1c
+};
+static uint32_t fme_vpp_strip_vertex(uint32_t dst, const float pos[3], const float normal[3],
+                                     uint32_t color, float u, float v, float size,
+                                     float tex_index, uint32_t *out) {
+    wrf(dst + 0u, pos[0]);
+    wrf(dst + 4u, pos[1]);
+    wrf(dst + 8u, pos[2]);
+    wrf(dst + 12u, normal[0]);
+    wrf(dst + 16u, normal[1]);
+    wrf(dst + 20u, normal[2]);
+    wrs32(dst + 24u, color);
+    wrf(dst + 28u, u);
+    wrf(dst + 32u, v);
+    wrf(dst + 36u, size);
+    if (tex_index < 0.0f) {
+        *out = dst + 40u;
+    } else {
+        wrf(dst + 40u, tex_index);
+        *out = dst + 44u;
+    }
+    return 1;
+}
+static int fme_vpp_idx16(uint32_t *cursor, uint16_t value) {
+    if (!fme_vpp_ok(*cursor, 2u)) return 0;
+    wrs16(*cursor, value);
+    *cursor += 2u;
+    return 1;
+}
+uint32_t fme_vpp_pack_strips(uint32_t renderer, uint32_t sp) {
+    (void)renderer;
+    uint32_t vertex = rds32(sp + 4u), indices = rds32(sp + 8u);
+    uint32_t strip_data = rds32(sp + 12u), vcount_p = rds32(sp + 16u),
+             icount_p = rds32(sp + 20u);
+    if (!fme_vp_particles || !fme_vpp_ok(vcount_p, 4u) || !fme_vpp_ok(icount_p, 4u)) return 0;
+    wrs32(vcount_p, 0);
+    wrs32(icount_p, 0);
+    if (!fme_vpp_ok(strip_data, 0x90u)) return 0;
+    uint32_t texindices = rds32(strip_data + 0x64u);
+    uint16_t strip_count = rds16(strip_data + 0x50u);
+    uint32_t strip_list = rds32(strip_data + 0x7cu);
+    if (!fme_vpp_ok(strip_list, (uint32_t)strip_count * 0x20u)) return 0;
+    if (!vertex || !indices) return 0;
+    uint32_t cur_vb = vertex, cur_ib = indices;
+    uint32_t vertex_count = 0, index_count = 0;
+    uint16_t cur_vertex = 0;
+    int first_strip = 1;
+    for (uint16_t si = 0; si < strip_count; si++) {
+        uint32_t strip_addr = strip_list + 0x20u * si;
+        uint16_t point_count = rds16(strip_addr + 4u);
+        uint16_t highest = rds16(strip_addr + 6u);
+        uint16_t max_points = rds16(strip_addr + 0x10u);
+        uint32_t points = rds32(strip_addr);
+        if (point_count >= 2) {
+            if (!first_strip) {
+                if (!fme_vpp_idx16(&cur_ib, (uint16_t)(cur_vertex - 1u)) ||
+                    !fme_vpp_idx16(&cur_ib, cur_vertex))
+                    return 0;
+                index_count += 2u;
+            } else {
+                first_strip = 0;
+            }
+            if (!max_points || !fme_vpp_ok(points, (uint32_t)point_count * 0x84u)) return 0;
+            float delta = highest > 1 ? 1.0f / ((float)highest - 1.0f) : 0.0f;
+            float cur_u = 0.0f;
+            uint16_t point_index = (uint16_t)rds32(strip_addr + 0x14u);
+            uint16_t strip_start = (uint16_t)(cur_vertex + 2u);
+            uint32_t tex_index_byte = texindices ? rds8(texindices + si) : 0;
+            for (uint16_t pi = 0; pi < point_count; pi++) {
+                uint32_t p = points + 0x84u * (uint32_t)point_index;
+                uint32_t color = 0xffffffffu;
+                if (rds32(strip_data + 0x28u))
+                    color = fme_vpp_pack_color(p + 0x6cu, 1);
+                float size = rdsf(p + 0x7cu) * rdsf(p + 0x80u);
+                float tex_index = texindices ? (float)tex_index_byte : -1.0f;
+                uint32_t next_vb = 0;
+                const float *pos = &((const struct FmeVppStripPoint *)gp(p))->vertex[0][0];
+                const float *nrm = &((const struct FmeVppStripPoint *)gp(p))->normal[0][0];
+                if (!fme_vpp_strip_vertex(cur_vb, &pos[0], &nrm[0], color, cur_u, 0.0f, size,
+                                          tex_index, &next_vb))
+                    return 0;
+                cur_vb = next_vb;
+                if (!fme_vpp_strip_vertex(cur_vb, &pos[3], &nrm[0], color, cur_u, 1.0f, size,
+                                          tex_index, &next_vb))
+                    return 0;
+                cur_vb = next_vb;
+                if (!fme_vpp_strip_vertex(cur_vb, &pos[6], &nrm[3], color, cur_u, 0.0f, size,
+                                          tex_index, &next_vb))
+                    return 0;
+                cur_vb = next_vb;
+                if (!fme_vpp_strip_vertex(cur_vb, &pos[9], &nrm[3], color, cur_u, 1.0f, size,
+                                          tex_index, &next_vb))
+                    return 0;
+                cur_vb = next_vb;
+                if (!fme_vpp_idx16(&cur_ib, cur_vertex) ||
+                    !fme_vpp_idx16(&cur_ib, (uint16_t)(cur_vertex + 1u)))
+                    return 0;
+                cur_vertex = (uint16_t)(cur_vertex + 4u);
+                index_count += 2u;
+                cur_u += delta;
+                point_index = (uint16_t)((point_index + 1u) % max_points);
+            }
+            if (!fme_vpp_idx16(&cur_ib, (uint16_t)(cur_vertex - 3u)) ||
+                !fme_vpp_idx16(&cur_ib, strip_start))
+                return 0;
+            index_count += 2u;
+            for (uint16_t pi = 0; pi < point_count; pi++) {
+                if (!fme_vpp_idx16(&cur_ib, strip_start) ||
+                    !fme_vpp_idx16(&cur_ib, (uint16_t)(strip_start + 1u)))
+                    return 0;
+                strip_start = (uint16_t)(strip_start + 4u);
+                index_count += 2u;
+            }
+            vertex_count += 4u * (uint32_t)point_count;
+        }
+    }
+    (void)cur_vb;
+    wrs32(vcount_p, vertex_count);
+    wrs32(icount_p, index_count);
+    fme_vpp_trace(3, texindices != 0, 0, "pack strips strips=%u verts=%u indices=%u stride=%u",
+                  (unsigned)strip_count, vertex_count, index_count, texindices ? 44u : 40u);
+    return index_count;
+}
+
+// ---- Soft pixel shaders and BSShaderNoLighting hooks ----------------------------------------
+static uint32_t fme_vpp_soft_name_va(unsigned i) {
+    if (i >= FME_VPP_SOFT_COUNT) return 0;
+    if (!fme_vpp_name_guest[i]) {
+        uint32_t g = gcalloc(1, 32u);
+        if (!g) return 0;
+        memcpy(gp(g), fme_vpp_soft_names[i], strlen(fme_vpp_soft_names[i]) + 1u);
+        fme_vpp_name_guest[i] = g;
+    }
+    return fme_vpp_name_guest[i];
+}
+static uint32_t fme_vpp_renderer(void) {
+    uint32_t r = rds32(0x11c73b4u);
+    if (!ptr_ok(r)) r = rds32(0x11f9508u);
+    return ptr_ok(r) ? r : 0;
+}
+static void fme_vpp_release_ref(uint32_t obj) {
+    if (!obj || obj >= 0xff000000u || obj < 0x1000u || !fx || !fx->call_this) return;
+    uint32_t refs = rds32(obj + 4u);
+    if (!refs) return;
+    refs--;
+    wrs32(obj + 4u, refs);
+    if (refs) return;
+    uint32_t vt = rds32(obj);
+    uint32_t del = vt ? rds32(vt + 4u) : 0;
+    if (del) fx->call_this(del, obj, 0, NULL);
+}
+static uint32_t fme_vpp_create_soft_ps(unsigned i) {
+    uint32_t renderer = fme_vpp_renderer();
+    uint32_t name_va = fme_vpp_soft_name_va(i);
+    if (!renderer || !name_va || !fx || !fx->call || !fx->call_this) return 0;
+    uint32_t raw = fme_shader_get(name_va);
+    if (!raw) return 0;
+    uint32_t device = rds32(renderer + 0x288u);
+    if (!ptr_ok(device)) return 0;
+    uint32_t vt = rds32(device);
+    uint32_t create = vt ? rds32(vt + 0x1a8u) : 0;   // IDirect3DDevice9::CreatePixelShader
+    if (!create) return 0;
+    uint32_t out = fme_vpp_guest_word(&fme_vpp_decl_out, 4u);
+    if (!out) return 0;
+    wrs32(out, 0);
+    uint32_t a[3] = {device, raw + 0x104u, out};
+    uint32_t hr = fx->call(create, 3, a);
+    if ((int32_t)hr < 0) return 0;
+    uint32_t d3d_ps = rds32(out);
+    if (!d3d_ps) return 0;
+    uint32_t obj = gcalloc(1, 0x30u);
+    if (!obj) return 0;
+    uint32_t renderer_arg = renderer;
+    fx->call_this(0xbe08f0u, obj, 1, &renderer_arg);   // NiD3DPixelShader ctor(this, renderer)
+    uint32_t ovt = rds32(obj);
+    uint32_t set_handle = ovt ? rds32(ovt + 0x80u) : 0;
+    uint32_t set_name = ovt ? rds32(ovt + 0x54u) : 0;
+    if (!set_handle || !set_name) {
+        fme_vpp_release_ref(obj);
+        return 0;
+    }
+    fx->call_this(set_handle, obj, 1, &d3d_ps);
+    fx->call_this(set_name, obj, 1, &name_va);
+    wrs32(obj + 4u, rds32(obj + 4u) + 1u);
+    return obj;
+}
+void fme_vpp_load_shaders(uint32_t thisp) {
+    if (!fme_vp_particles || !ptr_ok(thisp) || !fx || !fx->call_this) return;
+    fx->call_this(0xbc5c40u, thisp, 0, NULL);   // BSShaderNoLighting::LoadShaders
+    unsigned ok = 0, failed = 0;
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        uint32_t obj = fme_vpp_create_soft_ps(i);
+        uint32_t old = fme_vpp_soft_ps[i];
+        fme_vpp_soft_ps[i] = obj;
+        if (old != obj) fme_vpp_release_ref(old);
+        if (obj) ok++;
+        else failed++;
+    }
+    fme_vpp_trace(4u, ok, failed, "shaders loaded=%u failed=%u", ok, failed);
+}
+static void fme_vpp_release_stage(uint32_t stage) {
+    if (!ptr_ok(stage) || !fx || !fx->call_this) return;
+    uint32_t refs = rds32(stage + 0x60u);
+    if (!refs) return;
+    refs--;
+    wrs32(stage + 0x60u, refs);
+    if (refs) return;
+    fx->call_this(0xe7ecd0u, stage, 0, NULL);   // NiD3DTextureStage::ReturnStageToPool
+}
+uint32_t fme_vpp_load_stages(uint32_t thisp) {
+    uint32_t r = 0;
+    if (ptr_ok(thisp) && fx && fx->call_this) r = fx->call_this(0xbc77e0u, thisp, 0, NULL);
+    if (!fme_vp_particles || !ptr_ok(thisp) || !fx || !fx->call || !fx->call_this) return r;
+    uint32_t slot = fme_vpp_guest_word(&fme_vpp_stage_slot, 4u);
+    if (!slot) return r;
+    unsigned added = 0;
+    for (unsigned i = 0; i < 22u; i++) {
+        uint32_t pass = rds32(thisp + 0x6cu + 4u * i);
+        if (!ptr_ok(pass)) continue;
+        uint32_t stage_num = rds32(pass + 0x14u);   // NiD3DPass::m_uiCurrentStage
+        uint32_t arg = slot;
+        fx->call(0xe7edf0u, 1, &arg);   // NiD3DTextureStage::CreateNewStage(NiD3DTextureStagePtr&)
+        uint32_t stage = rds32(slot);
+        if (!ptr_ok(stage)) continue;
+        uint32_t sprop[5] = {stage, stage_num, 0u, 1u, 0u}; // CLAMP_S_CLAMP_T, D3DTEXF_POINT, false
+        fx->call(0xbe0cf0u, 5, sprop);
+        uint32_t sargs[2] = {stage_num, stage};
+        fx->call_this(0xe802b0u, pass, 2, sargs);
+        added++;
+    }
+    uint32_t last = rds32(slot);
+    wrs32(slot, 0);
+    fme_vpp_release_stage(last);
+    fme_vpp_trace(5u, added, 0, "stages passes=%u", added);
+    return r;
+}
+static uint32_t fme_vpp_depth_stage(uint32_t pass) {
+    if (!fme_vpp_ok(pass, 0x2au)) return 0;
+    uint32_t count = rds32(pass + 0x18u), capacity = rds16(pass + 0x28u);
+    uint32_t base = rds32(pass + 0x24u);
+    if (!count || count > UINT16_MAX || (capacity && count > capacity) ||
+        !fme_vpp_ok(base, count * 4u)) return 0;
+    uint32_t stage = rds32(base + 4u * (count - 1u));
+    return fme_vpp_ok(stage, 12u) ? stage : 0;
+}
+void fme_vpp_setup_textures(uint32_t thisp, uint32_t prop_state) {
+    int save_guard = fme_vpp_guard;
+    fme_vpp_guard = 1;
+    uint32_t prop = prop_state;
+    if (fx && fx->call_this) fx->call_this(0xbc8d40u, thisp, 1, &prop);
+    fme_vpp_guard = save_guard;
+    if (!fme_vp_particles || !fx || !fx->call_this) return;
+    uint32_t pass_type = rds32(0x11f91e4u);
+    if (pass_type < 66u || pass_type > 87u) return;
+    uint32_t pass = rds32(0x126f74cu);
+    uint32_t stage = fme_vpp_depth_stage(pass);
+    if (!stage) return;
+    uint32_t count = rds32(pass + 0x18u);
+    uint32_t depth = fme_depth_resolve ? fme_dr_get_depth_texture() : 0;
+    if (!depth) return;
+    wrs32(stage + 8u, depth);   // NiD3DTextureStage::m_pkTexture
+    uint32_t filter = 0u;       // NiTexturingProperty::FILTER_NEAREST
+    fx->call_this(0xe7def0u, stage, 1, &filter);
+    uint32_t allow = 0u;
+    fx->call_this(0xe7eb00u, stage, 1, &allow);
+    fme_vpp_trace(6u, pass_type, count, "setup pass=%u stage=%u depth=1", pass_type, count);
+}
+static int fme_vpp_set_render_ps(uint32_t handle) {
+    if (!fx || !fx->call_this || !ptr_ok(handle)) return 0;
+    uint32_t rs = rds32(0x126f728u);
+    uint32_t vt = ptr_ok(rs) ? rds32(rs) : 0;
+    uint32_t fn = vt ? rds32(vt + 0x7cu) : 0;   // NiD3DRenderState::SetPixelShader
+    if (!fn) return 0;
+    uint32_t a[2] = {handle, 0};
+    fx->call_this(fn, rs, 2, a);
+    return 1;
+}
+void fme_vpp_post_render_setup(uint32_t thisp, uint32_t prop_state) {
+    int save_guard = fme_vpp_guard;
+    fme_vpp_guard = 1;
+    uint32_t prop = prop_state;
+    if (fx && fx->call_this) fx->call_this(0xbc8d90u, thisp, 1, &prop);
+    fme_vpp_guard = save_guard;
+    if (!fme_vp_particles || !ptr_ok(thisp)) return;
+    uint32_t pass = rds32(0x126f74cu);
+    if (!ptr_ok(pass)) return;
+    uint32_t current = rds32(pass + 0x44u);   // NiD3DPass::m_spPixelShader
+    if (!current) return;
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        uint32_t base = rds32(thisp + 0x154u + 4u * i);
+        if (ptr_ok(base) && current == base) {
+            fme_vpp_set_render_ps(rds32(base + 0x2cu));
+            break;
+        }
+    }
+}
+static uint32_t fme_vpp_get_softscale_extra(uint32_t geo) {
+    if (!ptr_ok(geo) || !fx || !fx->call_this) return 0;
+    uint32_t slot = fme_vpp_guest_word(&fme_vpp_extra_slot, 4u);
+    if (!slot) return 0;
+    if (!rds32(slot)) {
+        uint32_t name = gstrdup("VPSoftScale");
+        if (!name) return 0;
+        uint32_t arg = name;
+        fx->call_this(0x438170u, slot, 1, &arg); // NiFixedString::NiFixedString(const char*)
+        gfree(name);
+        if (!rds32(slot)) return 0;
+    }
+    uint32_t key = slot;
+    return fx->call_this(0xa5bdd0u, geo, 1, &key); // NiObjectNET::GetExtraData(const NiFixedString&)
+}
+void fme_vpp_depth_constants(float nearf, float farf, int reversed, float out[4]) {
+    // Soft shader: viewZ = DepthConstants.w / (depth * DepthConstants.z + DepthConstants.x).
+    // Reverse-Z maps near to 1 and far to 0; Forward-Z maps near to 0 and far to 1.
+    if (reversed) {
+        out[0] = nearf;
+        out[1] = farf;
+        out[2] = farf - nearf;
+        out[3] = nearf * farf;
+    } else {
+        out[0] = farf;
+        out[1] = nearf;
+        out[2] = nearf - farf;
+        out[3] = nearf * farf;
+    }
+}
+void fme_vpp_update_constants(uint32_t thisp, uint32_t prop_state) {
+    int save_guard = fme_vpp_guard;
+    fme_vpp_guard = 1;
+    uint32_t prop = prop_state;
+    if (fx && fx->call_this) fx->call_this(0xbc9a50u, thisp, 1, &prop);
+    fme_vpp_guard = save_guard;
+    if (!fme_vp_particles || !ptr_ok(thisp) || !ptr_ok(prop_state) || !fx || !fx->call || !fx->call_this)
+        return;
+    uint32_t pass_type = rds32(0x11f91e4u);
+    if (pass_type < 66u || pass_type > 87u) return;
+    uint32_t pass = rds32(0x126f74cu);
+    if (!ptr_ok(pass)) return;
+    uint32_t shader_prop = rds32(prop_state + 0xcu);
+    if (!ptr_ok(shader_prop)) return;
+    int soft = (rds32(shader_prop + 0x24u) >> 30) & 1;   // BSShaderProperty::BSSP_UNK9 (IsSoft)
+    if (pass_type >= 82u && pass_type <= 87u) soft = 1;
+    uint32_t alpha = rds32(prop_state);
+    if (alpha && ptr_ok(alpha)) soft &= (rds16(alpha + 0x18u) & 1) != 0;
+    else soft = 0;
+    if (!soft) return;
+    // Retain the engine shader until the depth stage and all constants are ready.
+    uint32_t stage = fme_vpp_depth_stage(pass);
+    if (!stage || !fme_depth_resolve || !fme_dr_intz || rds32(stage + 8u) != fme_dr_intz) return;
+    uint32_t current = rds32(pass + 0x44u);   // NiD3DPass::m_spPixelShader
+    int swap = -1;
+    if (current) {
+        for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+            if (current == rds32(thisp + 0x154u + 4u * i) && fme_vpp_soft_ps[i]) {
+                swap = (int)i;
+                break;
+            }
+        }
+    }
+    uint32_t renderer = fme_vpp_renderer();
+    if (!renderer) return;
+    uint32_t device = rds32(renderer + 0x288u);
+    if (!ptr_ok(device)) return;
+    uint32_t dvt = rds32(device);
+    uint32_t set_vs = dvt ? rds32(dvt + 0x178u) : 0;   // SetVertexShaderConstantF
+    uint32_t set_ps = dvt ? rds32(dvt + 0x1b4u) : 0;   // SetPixelShaderConstantF
+    uint32_t scene = rds32(0x11deb7cu);
+    uint32_t cam = ptr_ok(scene) ? rds32(scene + 0xacu) : 0;
+    uint32_t render_pass = rds32(0x11f91e0u);
+    uint32_t geo = ptr_ok(render_pass) ? rds32(render_pass) : 0;
+    if (!ptr_ok(cam) || !ptr_ok(geo)) return;
+    float nearf = rdsf(cam + 0xecu), farf = rdsf(cam + 0xf0u);
+    if (!isfinite(nearf) || !isfinite(farf) || nearf <= 0.0f || farf <= nearf) return;
+    uint32_t bound = rds32(geo + 0x20u);
+    if (!ptr_ok(bound)) bound = 0x11f4288u;
+    float fsize = fme_vpp_finite_or(rdsf(bound + 0xcu), 0.0f);
+    float soft_scale = 0.25f;
+    uint32_t extra = fme_vpp_get_softscale_extra(geo);
+    if (ptr_ok(extra)) {
+        float v = rdsf(extra + 0xcu);   // NiFloatExtraData::m_fValue
+        if (isfinite(v)) soft_scale = v;
+    }
+    uint32_t sw = fx->call_this(0xb6c1a0u, renderer, 0, NULL);
+    uint32_t sh = fx->call_this(0xb6c1d0u, renderer, 0, NULL);
+    if (!sw || !sh) return;
+    if (!set_vs || !set_ps) return;
+    uint32_t vsbuf = fme_vpp_guest_word(&fme_vpp_vsconst_buf, 16u);
+    uint32_t psbuf = fme_vpp_guest_word(&fme_vpp_psconst_buf, 32u);
+    if (!vsbuf || !psbuf) return;
+    wrf(vsbuf, fsize);
+    wrf(psbuf + 0u, soft_scale);
+    wrf(psbuf + 4u, 0.0f);
+    wrf(psbuf + 8u, 1.0f / (float)sw);
+    wrf(psbuf + 12u, 1.0f / (float)sh);
+    float depth[4];
+    fme_vpp_depth_constants(nearf, farf, fme_lod_flicker_fix != 0, depth);
+    for (unsigned i = 0; i < 4u; i++) wrf(psbuf + 16u + 4u * i, depth[i]);
+    uint32_t a_vs[4] = {device, 41u, vsbuf, 1u};
+    uint32_t a_c8[4] = {device, 8u, psbuf, 1u};
+    uint32_t a_c9[4] = {device, 9u, psbuf + 16u, 1u};
+    if ((int32_t)fx->call(set_vs, 4, a_vs) < 0 ||
+        (int32_t)fx->call(set_ps, 4, a_c8) < 0 ||
+        (int32_t)fx->call(set_ps, 4, a_c9) < 0) return;
+    if (swap >= 0 && !fme_vpp_set_render_ps(rds32(fme_vpp_soft_ps[swap] + 0x2cu))) return;
+    fme_vpp_trace(7u, (uint32_t)(swap + 1), (pass_type << 1) | (fme_lod_flicker_fix != 0),
+                  "update pass=%u soft=1 swap=%d scale=%.4f near=%.3f far=%.3f rev=%u "
+                  "depth=(%.3f,%.3f,%.3f,%.3f) size=%.3f screen=%ux%u",
+                  pass_type, swap, soft_scale, nearf, farf, (unsigned)(fme_lod_flicker_fix != 0),
+                  depth[0], depth[1], depth[2], depth[3], fsize, sw, sh);
+}
+// Keep references to the two lock call-site hooks: they receive the pushed arguments and the
+// original NiDX9VertexBufferManager::Lock thunk in ECX. The size scaling reflects the new stride.
+uint32_t fme_vpp_lock_vb(uint32_t manager, uint32_t sp) {
+    if (!fme_vp_particles || !fx || !fx->call_this) return 0;
+    uint32_t a[4] = {rds32(sp), rds32(sp + 4u), rds32(sp + 8u), rds32(sp + 12u)};
+    uint32_t old_size = a[2];
+    if (fme_vpp_last_tex_indices)
+        a[2] = (old_size / 40u) * 44u;
+    else
+        a[2] = (old_size / 36u) * 40u;
+    fme_vpp_trace(8u, (uint32_t)(fme_vpp_last_tex_indices != 0), 0,
+                  "lock tex=%d in=%u out=%u", fme_vpp_last_tex_indices ? 1 : 0, old_size, a[2]);
+    return fx->call_this(0xe8bff0u, manager, 4, a);
+}
+
 // The mod's scripts (Project Nevada Core and Rebalance) use eight commands of the plugin it ships. Layouts are the
 // game's own: BGSProjectile 0x84 is its BGSExplosion (TESBoundObject 0x30 on; TESFullName 0x30, TESModel 0x3c,
 // BGSPreloadable 0x54, BGSDestructibleObjectForm 0x58, then flags 0x60). BGSExplosion 0x30 on: TESFullName 0x30,
@@ -7841,6 +9491,22 @@ static void fme_early_render_config_init(void) {
     fme_lod_flicker_fix = fme_shader_loader && has_loose &&
                           tweak_number(file, "Fixes", "LODFlickerFix", 0) != 0;
     fme_allow_unsafe_shaders = tweak_number(file, "Fixes", "AllowUnsafeLooseShaders", 0) != 0;
+    // Default enablement follows the staged loose shader pack (the loose loader sees the active VFS). The
+    // explicit options let a profile opt out (or pin a pack on for a run).
+    int has_depth_resolve = has_loose && data_file_exists("Shaders/Loose/ISDOF.pso");
+    int has_vp_terrain = has_loose && data_file_exists("Shaders/Loose/SLS2002.vso");
+    fme_depth_resolve = fme_shader_loader && has_depth_resolve &&
+                        tweak_number(file, "Fixes", "DepthResolve", 1) != 0;
+    fme_vp_terrain = fme_shader_loader && has_vp_terrain &&
+                     tweak_number(file, "Fixes", "VanillaPlusTerrain", 1) != 0;
+    // Vanilla Plus Particles needs its staged vertex/soft-pixel pack and the depth texture
+    // provider. The pack is present only in Extended; Base keeps the particle provider off even
+    // if a LOD Flicker Fix copy of the NOLIGHT vertex shaders is staged.
+    int has_vp_particles = has_loose &&
+                           data_file_exists("Shaders/Loose/NOLIGHTTEXSOFT.pso") &&
+                           data_file_exists("Shaders/Loose/NOLIGHT000.vso");
+    fme_vp_particles = fme_shader_loader && has_vp_particles && fme_depth_resolve &&
+                       tweak_number(file, "Fixes", "VanillaPlusParticles", 1) != 0;
     early_render_loaded = 1;
     pthread_mutex_unlock(&render_config_mutex);
 }
@@ -8052,6 +9718,9 @@ void fme_load_native_fixes(void) {
                     fme_shader_loader, fme_lod_flicker_fix, fme_allow_unsafe_shaders, fme_local_map_res,
                     fme_third_person_aim_blend, fme_lod_use_specular, fme_hnvse_merge_regions,
                     fme_moonlight_phase);
+        if (fme_depth_resolve || fme_vp_terrain || fme_vp_particles)
+            fx->log("native phase5: DepthResolve=%d, VanillaPlusTerrain=%d, VanillaPlusParticles=%d",
+                    fme_depth_resolve, fme_vp_terrain, fme_vp_particles);
         if (fme_hnvse_merge_regions || fme_third_person_aim_blend > 0 || fme_jip_ignore_dtdr ||
             fme_jg_no_muzzle_cooldown || fme_weightless_worn_armor || fme_weightless_worn_pa ||
             fme_npc_diff_fix || fme_skip_intro_video || fme_itr_kill_actor_xp_fix ||
