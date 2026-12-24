@@ -357,6 +357,8 @@ e6cbd0 { void fme_lff_proj_persp(uint32_t, uint32_t); fme_lff_proj_persp(R_esi, 
 9bb225 { extern int fme_jg_no_muzzle_cooldown; if (fme_jg_no_muzzle_cooldown) ST(0) = 0.0; }
 # Phase 4: Stewie bWeightlessWornArmor / bWeightlessWornPowerArmor (GetInventoryWeight)
 4d0e8a { int fme_worn_armor_weightless(uint32_t); if (fme_worn_armor_weightless(rd32(R_ebp - 0x54))) wrf(R_ebp - 0x6c, 0.0f); }
+# Phase 4: Stewie AP regen modifiers with no equipped weapon (Action Point Regen entry point)
+88b6f4 { uint32_t fme_ap_regen_weapon(uint32_t); if (!R_edx) R_edx = fme_ap_regen_weapon(R_edx); }
 # Phase 4: Stewie bDifficultyDoesntAffectNPCToNPCDamage (Actor::AdjustDamageByDifficulty)
 8808c2 { int fme_skip_npc_difficulty(uint32_t, uint32_t); if (fme_skip_npc_difficulty(R_ecx, rd32(R_ebp + 0xc))) goto L_8808e5; }
 # Phase 4: Stewie bSkipIntroVideo (Main startup sIntroSequence)

@@ -2016,6 +2016,7 @@ static int c_ternary(const FMECall *c, double *r) {
 #define FNV_BLOCK_TABLE 0x0118e2f0u    // the script block types: 40-byte entries like the command table's
 #define FT_SCPT 17
 #define LAMBDA_ID 0xFE000000u
+#define FILE_SCRIPT_ID 0xFD000000u
 typedef struct {
     uint32_t parent, data, locals, script;
 } Lambda;
@@ -2041,15 +2042,16 @@ static uint32_t lambda_id(Ctx *x, uint32_t data, uint32_t len) {
     lambdas[nlambdas] = (Lambda){parent, data, locals, s};
     return LAMBDA_ID | (uint32_t)nlambdas++;
 }
+static uint32_t file_script(uint32_t id);
 static uint32_t form_or_lambda(uint32_t id) {
     if ((id & 0xFF000000u) == 0xFE000000u) {
         uint32_t i = id & 0xFFFFFF;
         return i < (uint32_t)nlambdas ? lambdas[i].script : 0;
     }
+    if ((id & 0xFF000000u) == FILE_SCRIPT_ID) return file_script(id);
     return fx->lookup_form(id);
 }
 // scripts CompileScript made from files: they are no forms of the game's, so they are found here by the id they got
-#define FILE_SCRIPT_ID 0xFD000000u
 static struct {
     char path[256];
     uint32_t script;
@@ -2060,6 +2062,18 @@ static uint32_t file_script(uint32_t id) {
         if (file_scripts[i].script && FORM_ID(file_scripts[i].script) == id) return file_scripts[i].script;
     return 0;
 }
+#ifdef TEST_VNV
+void fme_test_add_file_script(uint32_t script) {
+    if (nfile_scripts < 256) {
+        file_scripts[nfile_scripts].path[0] = 0;
+        file_scripts[nfile_scripts].script = script;
+        nfile_scripts++;
+    }
+}
+uint32_t fme_test_form_or_lambda(uint32_t id) {
+    return form_or_lambda(id);
+}
+#endif
 static uint32_t script_of(uint32_t id, uint32_t *locals) {
     *locals = 0;
     if ((id & 0xFF000000u) == LAMBDA_ID) {

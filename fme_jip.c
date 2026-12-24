@@ -3526,9 +3526,26 @@ static void ev_now_raw(CPU *c, int kind, uint32_t actor_id, uint32_t other_id, f
     *c = saved;
 }
 void fme_ev_menu_open(CPU *c, uint32_t menu_id) {
-    ev_now_raw(c, EV_MENU_OPEN, 0, menu_id, 0);
+    (void)c;
+    // Hook 0x7079a8 fires while the engine constructs the menu object, before InterfaceManager attaches
+    // the menu tile tree. Handlers such as MCM Extender's OnPauseMenuOpen query StartMenu tiles, and
+    // GetUIFloat on a not-yet-attached menu returns -999 (truthy in a failing early-return check). Queue
+    // the event for the next frame hook so handlers see the opened menu.
+    ev_push_raw(EV_MENU_OPEN, 0, menu_id, 0);
 }
 void fme_ev_menu_close(CPU *c, uint32_t menu_id) {
+    int pending_open = 0;
+    pthread_mutex_lock(&evmu);
+    for (int i = 0; i < nevq; i++)
+        if (evq[i].kind == EV_MENU_OPEN && evq[i].other == menu_id) {
+            pending_open = 1;
+            break;
+        }
+    pthread_mutex_unlock(&evmu);
+    if (pending_open) {
+        ev_push_raw(EV_MENU_CLOSE, 0, menu_id, 0);
+        return;
+    }
     ev_now_raw(c, EV_MENU_CLOSE, 0, menu_id, 0);
 }
 void fme_ev_proj_impact(CPU *c, uint32_t proj) {
@@ -7466,11 +7483,14 @@ static IniVal *cached_setting(const FMECall *c, const char *key, const char *fil
         if (*p == '\\')
             *p = '/';
     // ShowOff starts in Data/Config. A single parent is valid for native
-    // settings files immediately under Data/NVSE/Plugins, never arbitrary paths.
+    // settings files immediately under Data/NVSE/Plugins, and for MCM Extender's
+    // read-only translation INIs under Data/MCM/Translations, never arbitrary paths.
     if (strstr(f.s, "..")) {
-        static const char prefix[] = "../NVSE/Plugins/";
-        if (strncasecmp(f.s, prefix, sizeof prefix - 1)) return NULL;
-        const char *leaf = f.s + sizeof prefix - 1;
+        static const char p_nvse[] = "../NVSE/Plugins/", p_mcm[] = "../MCM/Translations/";
+        const char *leaf = NULL;
+        if (!strncasecmp(f.s, p_nvse, sizeof p_nvse - 1)) leaf = f.s + sizeof p_nvse - 1;
+        else if (!strncasecmp(f.s, p_mcm, sizeof p_mcm - 1)) leaf = f.s + sizeof p_mcm - 1;
+        else return NULL;
         const char *ext = strrchr(leaf, '.');
         if (!*leaf || strchr(leaf, '/') || strstr(leaf, "..") || (ext && strcasecmp(ext, ".ini"))) return NULL;
     }
@@ -9488,8 +9508,13 @@ static void fme_early_render_config_init(void) {
     else fme_local_map_res = hrlm_default;
     int has_loose = has_loose_shaders_dir();
     fme_shader_loader = tweak_number(file, "Fixes", "ShaderLoader", has_loose ? 1 : 0) != 0;
+    // LOD Flicker Fix ships 219 stripped-CTAB shaders whose depth convention is Reverse-Z. Follow
+    // the staged pack for this profile (GRASS2000.vso is unique to that mod); [Fixes]
+    // LODFlickerFix=0 or 1 remains an explicit per-profile override, and profiles without the
+    // pack stay in the engine's original depth convention.
+    int has_lod_pack = has_loose && data_file_exists("Shaders/Loose/GRASS2000.vso");
     fme_lod_flicker_fix = fme_shader_loader && has_loose &&
-                          tweak_number(file, "Fixes", "LODFlickerFix", 0) != 0;
+                          tweak_number(file, "Fixes", "LODFlickerFix", has_lod_pack ? 1 : 0) != 0;
     fme_allow_unsafe_shaders = tweak_number(file, "Fixes", "AllowUnsafeLooseShaders", 0) != 0;
     // Default enablement follows the staged loose shader pack (the loose loader sees the active VFS). The
     // explicit options let a profile opt out (or pin a pack on for a run).
@@ -9549,9 +9574,12 @@ static void fme_early_phase4_config_init(void) {
     pthread_mutex_unlock(&phase4_config_mutex);
 }
 
+static int fme_stewie_compat;
+
 void fme_load_native_fixes(void) {
     itr_startup();
     ini_load_stewie();
+    fme_stewie_compat = data_file_exists("NVSE/Plugins/nvse_stewie_tweaks.ini");
     opt_patches_loaded = 0;
     opt_patches_init();
     jg_patches_loaded = 0;
@@ -9776,6 +9804,12 @@ void fme_load_native_fixes(void) {
 }
 
 // ---- Phase 4 hook handlers -----------------------------------------------------------------------
+// Stewie's AP regen entry point patch passes the global fists weapon when nothing is equipped.
+uint32_t fme_ap_regen_weapon(uint32_t weapon) {
+    if (weapon || !fme_stewie_compat) return weapon;
+    uint32_t fists = rds32(0x011ca278u);
+    return ptr_ok(fists) && FORM_TYPE(fists) == 40 ? fists : 0;
+}
 int fme_early_skip_intro(void) {
     fme_early_phase4_config_init();
     return fme_skip_intro_video;
