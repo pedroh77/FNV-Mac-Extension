@@ -190,12 +190,15 @@ enum {
     EV_KINDS
 };
 static int nevh[EV_KINDS];   // defined with the events, further down
+extern int fme_diamove;
 static void msgbox_frame(void);
 static void itr_door_update(int reset);
 static void jg_camera_frame(void);
+void fme_diamove_frame(void);
 void fme_events_frame(void) {
     itr_door_update(0);
     jg_camera_frame();
+    if (fme_diamove) fme_diamove_frame();
     msgbox_frame();
     {
         void fme_invrefs_frame(void);
@@ -3985,6 +3988,19 @@ static int itr_door_distance = 140, itr_door_timeout = 8000;
 int fme_itr_save_size, fme_itr_lockpick_karma, fme_itr_door_pinch;
 int fme_itr_door_ownership, fme_itr_music_reset, fme_itr_detection_guard;
 int fme_itr_pathing_guard, fme_itr_navmesh_guard, fme_itr_havok_guard;
+int fme_viewmodel_shading_fix, fme_high_res_water_fog, fme_high_res_screens, fme_moonlight_nvse;
+int fme_climate_control, fme_cloud_upgrade, fme_diamove;
+int fme_extra_cameras = 1;
+static struct { char name[64]; uint32_t cam; } extra_cams[16];
+static uint32_t extra_cam_culler;
+static uint32_t grt_culling_proc;
+static int in_extra_camera_render;
+static float fme_moon_mult[5] = {0.0f, 0.33f, 0.5f, 0.9f, 1.0f};
+static float fme_cloud_speed = 100.0f, fme_cloud_max_speed = 5.0f, fme_cloud_volatility = 5.0f;
+static float fme_cloud_sub_speed[4] = {0.2f, 1.0f, 0.7f, 0.3f};
+static float fme_cloud_sub_volatility[4] = {0.2f, 0.3f, 0.4f, 0.5f};
+static float fme_cloud_phase[4];
+static int fme_dia_turn_frames = 25, fme_dia_disable_spine_turn = 1, fme_dia_frame_state;
 static int early_phase4_loaded;
 static pthread_mutex_t phase4_config_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int n_hnvse_merges;
@@ -8107,6 +8123,16 @@ static void vnv_nodes_reset(void);
 static int v_is_johnny(enum VEvent kind) {
     return kind <= PROCESS || kind == CROSSHAIR || kind == SETTINGS_UPDATE || kind == UI_DELTA || kind == SLEEP_WAIT;
 }
+static void extra_cam_detach(uint32_t cam) {
+    if (!cam || !ptr_ok(cam)) return;
+    uint32_t parent = rds32(cam + 0x18u);
+    if (ptr_ok(parent)) {
+        uint32_t vt = rds32(parent);
+        uint32_t fn = ptr_ok(vt) ? rds32(vt + 0xE8u) : 0;
+        if (fn && fx && fx->call_this) fx->call_this(fn, parent, 1, &cam);
+    }
+    wrs32(cam + 0x18u, 0);
+}
 static void vnv_reset(void) {
     vnv_clear_callbacks();
     vnv_nodes_reset();
@@ -8118,6 +8144,15 @@ static void vnv_reset(void) {
     fme_breath_underwater = 0;
     fme_vats_menu_pressed = 0;
     fme_vats_controller_lt = 0;
+    memset(fme_cloud_phase, 0, sizeof fme_cloud_phase);
+    fme_dia_frame_state = 0;
+    for (int i = 0; i < 16; i++) {
+        if (extra_cams[i].cam) extra_cam_detach(extra_cams[i].cam);
+    }
+    memset(extra_cams, 0, sizeof extra_cams);
+    extra_cam_culler = 0;
+    grt_culling_proc = 0;
+    in_extra_camera_render = 0;
     pthread_mutex_lock(&vmu);
     npending = 0;
     for (int k = 0; k < V_EVENT_COUNT; k++) {
@@ -9409,6 +9444,13 @@ static double tweak_number(const char *file, const char *section, const char *ke
     double x = strtod(v->val, &end);
     return end != v->val && isfinite(x) ? x : fallback;
 }
+static int tweak_bool(const char *file, const char *section, const char *key, int fallback) {
+    IniVal *v = ini_find(file, section, key, 0);
+    if (!v) return fallback;
+    if (!strcasecmp(v->val, "true") || !strcasecmp(v->val, "yes") || !strcasecmp(v->val, "on")) return 1;
+    if (!strcasecmp(v->val, "false") || !strcasecmp(v->val, "no") || !strcasecmp(v->val, "off")) return 0;
+    return tweak_number(file, section, key, fallback) != 0;
+}
 int fme_vats_lag, fme_weapon_timer, fme_muzzle_light, fme_vats_cancel;
 int fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake;
 int fme_fast_title, fme_no_name_limit, fme_cancel_opposites;
@@ -9723,6 +9765,61 @@ void fme_load_native_fixes(void) {
     for (size_t i = 0; i < sizeof companions / sizeof companions[0]; ++i)
         if (data_file_exists(companions[i] + 3)) ini_load(companions[i]);
 
+    // Phase 6C native handlers. The companion INIs supply the same defaults their Windows plugins use.
+    fme_viewmodel_shading_fix = tweak_number(file, "Fixes", "ViewmodelShadingFix", base) != 0;
+    fme_high_res_water_fog = tweak_number(file, "Fixes", "HighResWaterFog", base) != 0;
+    fme_high_res_screens = tweak_number(file, "Fixes", "HighResolutionScreens", base) != 0;
+    fme_climate_control = tweak_number(file, "Fixes", "ClimateControl", base) != 0;
+    int has_moonlight = data_file_exists("NVSE/Plugins/MoonlightNVSE.ini");
+    fme_moonlight_nvse = tweak_number(file, "Fixes", "MoonlightNVSE", has_moonlight) != 0;
+    static const float moon_defaults[5] = {0.0f, 0.33f, 0.5f, 0.9f, 1.0f};
+    for (int i = 0; i < 5; i++) fme_moon_mult[i] = moon_defaults[i];
+    if (has_moonlight) {
+        ini_load(moonlight);
+        for (int i = 0; i < 5; i++) {
+            char key[24];
+            snprintf(key, sizeof key, "fMoonMult%d", i);
+            fme_moon_mult[i] = (float)tweak_number(moonlight, "Main", key, moon_defaults[i]);
+        }
+    }
+    int has_cloud = data_file_exists("NVSE/Plugins/CloudUpgrade.ini");
+    fme_cloud_upgrade = tweak_number(file, "Fixes", "CloudUpgrade", has_cloud) != 0;
+    fme_cloud_speed = 100.0f;
+    fme_cloud_max_speed = 5.0f;
+    fme_cloud_volatility = 5.0f;
+    static const float cloud_ss[4] = {0.2f, 1.0f, 0.7f, 0.3f};
+    static const float cloud_sv[4] = {0.2f, 0.3f, 0.4f, 0.5f};
+    for (int i = 0; i < 4; i++) {
+        fme_cloud_sub_speed[i] = cloud_ss[i];
+        fme_cloud_sub_volatility[i] = cloud_sv[i];
+    }
+    if (has_cloud) {
+        const char *cloud = "../NVSE/Plugins/CloudUpgrade.ini";
+        ini_load(cloud);
+        fme_cloud_speed = (float)tweak_number(cloud, "Global", "Speed", 100.0);
+        fme_cloud_max_speed = (float)tweak_number(cloud, "Global", "MaxSpeed", 5.0);
+        fme_cloud_volatility = (float)tweak_number(cloud, "Global", "Volatility", 5.0);
+        for (int i = 0; i < 4; i++) {
+            char sec[16];
+            snprintf(sec, sizeof sec, "Layer %d", i + 1);
+            fme_cloud_sub_speed[i] = (float)tweak_number(cloud, sec, "SubSpeed", cloud_ss[i]);
+            fme_cloud_sub_volatility[i] = (float)tweak_number(cloud, sec, "SubVolatility", cloud_sv[i]);
+        }
+    }
+    int has_diamove = data_file_exists("NVSE/Plugins/DiaMoveNVSE.ini");
+    fme_diamove = tweak_number(file, "Fixes", "DiaMoveNVSE", has_diamove) != 0;
+    fme_extra_cameras = tweak_number(file, "Fixes", "ExtraCameras", 1) != 0;
+    if (getenv("FME_NO_EXTRA_CAMERAS")) fme_extra_cameras = 0;
+    fme_dia_turn_frames = 25;
+    fme_dia_disable_spine_turn = 1;
+    if (has_diamove) {
+        const char *dia = "../NVSE/Plugins/DiaMoveNVSE.ini";
+        ini_load(dia);
+        fme_dia_turn_frames = (int)tweak_number(dia, "ControlNode", "framesNeededToTurn45Degree", 25);
+        fme_dia_disable_spine_turn =
+            tweak_bool(dia, "Spine2ControlNode", "bDisable3rdUnarmedMeleeSpineTurn", 1);
+    }
+
     if (fx && fx->log) {
         if (base || alpha || fme_zlib_update)
             fx->log("native fixes: zlib %d, alpha blend %d, texture effects %d, particles %d",
@@ -9749,6 +9846,9 @@ void fme_load_native_fixes(void) {
         if (fme_depth_resolve || fme_vp_terrain || fme_vp_particles)
             fx->log("native phase5: DepthResolve=%d, VanillaPlusTerrain=%d, VanillaPlusParticles=%d",
                     fme_depth_resolve, fme_vp_terrain, fme_vp_particles);
+        fx->log("native phase6c: ViewmodelShading=%d, WaterFog=%d, HighResScreens=%d, Moonlight=%d, ClimateControl=%d, CloudUpgrade=%d, DiaMove=%d, ExtraCameras=%d",
+                fme_viewmodel_shading_fix, fme_high_res_water_fog, fme_high_res_screens, fme_moonlight_nvse,
+                fme_climate_control, fme_cloud_upgrade, fme_diamove, fme_extra_cameras);
         if (fme_hnvse_merge_regions || fme_third_person_aim_blend > 0 || fme_jip_ignore_dtdr ||
             fme_jg_no_muzzle_cooldown || fme_weightless_worn_armor || fme_weightless_worn_pa ||
             fme_npc_diff_fix || fme_skip_intro_video || fme_itr_kill_actor_xp_fix ||
@@ -11588,6 +11688,562 @@ void fme_viewmodel_frustum(uint32_t camera,uint32_t frustum) {
 }
 
 
+// ---- Phase 6C native handlers ----
+static uint32_t fme_phase6c_temp(uint32_t size, int *from_fx) {
+    *from_fx = 0;
+    if (fx && fx->alloc) {
+        uint32_t p = fx->alloc(size);
+        if (p) {
+            *from_fx = 1;
+            return p;
+        }
+    }
+    return gcalloc(1, size);
+}
+static void fme_phase6c_temp_free(uint32_t p, int from_fx) {
+    if (!p) return;
+    if (from_fx) {
+        if (fx && fx->free) fx->free(p);
+    } else
+        gfree(p);
+}
+static int fme_phase6c_node_is(uint32_t node, uint32_t fn) {
+    if (!ptr_ok(node)) return 0;
+    uint32_t vt = rds32(node);
+    if (!ptr_ok(vt)) return 0;
+    return rds32(vt + 0x0cu) == fn;
+}
+static int fme_phase6c_rtti_has(uint32_t obj, uint32_t want) {
+    uint32_t vt = rds32(obj);
+    if (!ptr_ok(vt)) return 0;
+    uint32_t rtti = rds32(vt);
+    if (rtti >= 0x00400000u && rtti < 0x00f00000u) {
+        uint32_t fn = rds32(vt + 8u);
+        if (ptr_ok(fn) && fx && fx->call_this) rtti = fx->call_this(fn, obj, 0, NULL);
+        else rtti = 0;
+    }
+    for (int i = 0; i < 32 && ptr_ok(rtti); i++) {
+        if (rtti == want) return 1;
+        uint32_t next = rds32(rtti + 4u);
+        if (!ptr_ok(next) || next == rtti) break;
+        rtti = next;
+    }
+    return 0;
+}
+void fme_vm_eye_offset(uint32_t pv) {
+    if (!ptr_ok(pv)) return;
+    uint32_t ssn = rds32(0x011F91C8u);
+    if (!ptr_ok(ssn)) return;
+    for (unsigned i = 0; i < 3; i++) {
+        float off = rdsf(ssn + 0x1E4u + 4u * i), cur = rdsf(pv + 4u * i);
+        if (!isfinite(off) || !isfinite(cur)) continue;
+        wrsf(pv + 4u * i, cur + off);
+    }
+}
+static void fme_vm_lights_walk(uint32_t node, unsigned depth, const float off[3]) {
+    if (!ptr_ok(node) || depth >= 32) return;
+    if (!fme_phase6c_node_is(node, 0x6815C0u)) return;
+    uint32_t data = rds32(node + 0xA0u);
+    uint32_t count = rds16(node + 0xA6u);
+    if (!count) count = rds16(node + 0xA8u);
+    if (!ptr_ok(data) || !count) return;
+    if (count > 4096u) count = 4096u;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t child = rds32(data + 4u * i);
+        if (!ptr_ok(child)) continue;
+        if (fme_phase6c_node_is(child, 0x6815C0u)) {
+            fme_vm_lights_walk(child, depth + 1u, off);
+        } else if (fme_phase6c_rtti_has(child, 0x011F4A28u)) {
+            for (unsigned j = 0; j < 3; j++) {
+                float cur = rdsf(child + 0x8Cu + 4u * j);
+                if (isfinite(cur)) wrsf(child + 0x8Cu + 4u * j, cur - off[j]);
+            }
+        }
+    }
+}
+void fme_vm_offset_player_lights(void) {
+    uint32_t pc = rds32(0x011DEA3Cu);
+    if (!ptr_ok(pc)) return;
+    uint32_t root = rds32(pc + 0x694u);
+    if (!ptr_ok(root)) return;
+    uint32_t ssn = rds32(0x011F91C8u);
+    if (!ptr_ok(ssn)) return;
+    float off[3];
+    for (unsigned i = 0; i < 3; i++) {
+        off[i] = rdsf(ssn + 0x1E4u + 4u * i);
+        if (!isfinite(off[i])) return;
+    }
+    fme_vm_lights_walk(root, 0, off);
+}
+void fme_vm_culler_frustum(uint32_t culler) {
+    if (!ptr_ok(culler)) return;
+    uint32_t cam = rds32(culler + 0x0Cu);
+    if (!ptr_ok(cam)) return;
+    uint32_t dst = culler + 0x10u, src = cam + 0xDCu;
+    for (unsigned i = 0; i < 7; i++) wrs32(dst + 4u * i, rds32(src + 4u * i));
+    if (fx && fx->call_this) {
+        uint32_t args[2] = {culler + 0x10u, cam + 0x64u};
+        fx->call_this(0x00A74E10u, culler + 0x2Cu, 2, args);
+    }
+    wrs32(culler + 0x8Cu, 63u);
+}
+void fme_water_fog_size(uint32_t pw, uint32_t ph) {
+    uint32_t w = rds32(0x011F9430u), h = rds32(0x011F9434u);
+    if (w > 0x200u && h > 0x200u && w <= 4096u && h <= 4096u &&
+        ptr_ok(pw) && ptr_ok(ph)) {
+        wrs32(pw, w);
+        wrs32(ph, h);
+    }
+}
+uint32_t fme_high_res_screen_width(void) {
+    if (!fme_high_res_screens) return 0;
+    uint32_t w = rds32(0x011F9430u);
+    return (w > 0x500u && w <= 4096u) ? w : 0;
+}
+typedef struct {
+    float sunrise_begin, sunrise_end, sunset_begin, sunset_end, transition;
+} FmeMoonTimes;
+static float fme_moon_cache_f(uint32_t addr) {
+    float v = rdsf(addr);
+    return isfinite(v) ? v : 0.0f;
+}
+static FmeMoonTimes fme_moon_times(uint32_t sky) {
+    FmeMoonTimes t;
+    t.sunrise_begin = fme_moon_cache_f(0x011CA9E8u);
+    t.sunrise_end = fme_moon_cache_f(0x011CA9ECu);
+    t.sunset_begin = fme_moon_cache_f(0x011CA9F0u);
+    t.sunset_end = fme_moon_cache_f(0x011CA9F4u);
+    t.transition = fme_moon_cache_f(0x011CCEA8u);
+    if (t.transition < 0) t.transition = 0;
+    if (!t.sunrise_begin && !t.sunrise_end && !t.sunset_begin && !t.sunset_end) {
+        t.sunrise_begin = t.sunrise_end = 6.0f;
+        t.sunset_begin = t.sunset_end = 18.0f;
+    }
+    if (!t.sunrise_end && t.sunrise_begin) t.sunrise_end = t.sunrise_begin;
+    if (!t.sunset_begin && t.sunset_end) t.sunset_begin = t.sunset_end;
+    if (!t.sunset_end && t.sunset_begin) t.sunset_end = t.sunset_begin;
+    (void)sky;
+    return t;
+}
+static float fme_moon_trans_end(float begin, float end, float transition) {
+    return (begin + end) * 0.5f + transition * 0.5f;
+}
+static float fme_moon_phase(uint32_t sky) {
+    uint32_t climate = ptr_ok(sky) ? rds32(sky + 0x0Cu) : 0;
+    if (!ptr_ok(climate)) return 0.0f;
+    int phase_days = rds8(climate + 0x55u) & 0x3Fu;
+    if (phase_days <= 0) return 0.0f;
+    uint32_t days_global = rds32(0x011DE7B8u + 0x10u);
+    float days = ptr_ok(days_global) ? rdsf(days_global + 0x24u) : 0.0f;
+    if (!isfinite(days)) days = 0;
+    double cycle = (double)phase_days * 8.0;
+    double r = fmod((double)days, cycle);
+    if (r < 0) r += cycle;
+    return (float)(r / (double)phase_days);
+}
+static float fme_moon_phase_mult(float phase) {
+    if (!fme_moonlight_phase) return 1.0f;
+    if (phase > 4.25f && phase < 5.25f) return fme_moon_mult[0];
+    if ((phase > 3.25f && phase < 4.25f) || (phase > 5.25f && phase < 6.25f)) return fme_moon_mult[1];
+    if ((phase > 2.25f && phase < 3.25f) || (phase > 6.25f && phase < 7.25f)) return fme_moon_mult[2];
+    if ((phase > 1.25f && phase < 2.25f) || (phase > 7.25f && phase < 8.25f) || phase < 0.25f)
+        return fme_moon_mult[3];
+    if (phase > 0.25f && phase < 1.25f) return fme_moon_mult[4];
+    return 1.0f;
+}
+static float fme_phase6c_clamp(float v, float lo, float hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+static void fme_moon_zrot(uint32_t node, float angle) {
+    if (!ptr_ok(node)) return;
+    float c = cosf(angle), s = sinf(angle);
+    wrsf(node + 0x34u, c);      wrsf(node + 0x38u, s);      wrsf(node + 0x3Cu, 0.0f);
+    wrsf(node + 0x40u, -s);     wrsf(node + 0x44u, c);      wrsf(node + 0x48u, 0.0f);
+    wrsf(node + 0x4Cu, 0.0f);   wrsf(node + 0x50u, 0.0f);   wrsf(node + 0x54u, 1.0f);
+}
+static float fme_cell_north(uint32_t cell) {
+    float north = 0.0f;
+    int got = 0;
+    if (ptr_ok(cell) && (rds8(cell + 0x24u) & 1u) && fx && fx->call_this) {
+        uint32_t type = 0x43u;
+        uint32_t ex = fx->call_this(0x00410220u, cell + 0x28u, 1, &type);
+        if (ptr_ok(ex)) {
+            float v = rdsf(ex + 0x0Cu);
+            if (isfinite(v)) { north = v; got = 1; }
+        }
+    }
+    if (!got && ptr_ok(cell) && fx && fx->call_this) {
+        fx->call_this(0x00555AD0u, cell, 0, NULL);
+        double v = fpop(&(FMECall){.cpu = rt_cpu()});
+        if (isfinite(v)) north = (float)v;
+    }
+    return north;
+}
+void fme_moonlight_rot(uint32_t light, uint32_t rot_ptr) {
+    if (!ptr_ok(light)) return;
+    uint32_t sky = rds32(0x011DEA20u);
+    uint32_t moon = 0;
+    uint32_t sun_rot = rot_ptr;
+    int have_temp = 0, temp_from_fx = 0;
+    if (ptr_ok(sky)) {
+        moon = rds32(sky + 0x30u);
+        if (!ptr_ok(moon)) moon = rds32(sky + 0x34u);
+    }
+    if (ptr_ok(sky) && ptr_ok(moon) && ptr_ok(rot_ptr)) {
+        FmeMoonTimes t = fme_moon_times(sky);
+        float hour = rdsf(sky + 0xECu);
+        if (isfinite(hour) && (hour >= t.sunset_end || hour < t.sunrise_begin)) {
+            uint32_t moon_node = rds32(moon + 0x08u);
+            if (ptr_ok(moon_node)) {
+                static const float krot[9] = {0.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+                float a[9], out[9];
+                int ok = 1;
+                for (unsigned i = 0; i < 9; i++) {
+                    a[i] = rdsf(moon_node + 0x68u + 4u * i);
+                    if (!isfinite(a[i])) ok = 0;
+                }
+                if (ok) {
+                    for (unsigned r = 0; r < 3; r++) {
+                        for (unsigned c = 0; c < 3; c++) {
+                            float sum = 0.0f;
+                            for (unsigned k = 0; k < 3; k++) sum += a[r * 3 + k] * krot[k * 3 + c];
+                            out[r * 3 + c] = sum;
+                        }
+                    }
+                    int finite = 1;
+                    for (unsigned i = 0; i < 9; i++) if (!isfinite(out[i])) finite = 0;
+                    if (finite) {
+                        uint32_t tmp = fme_phase6c_temp(36u, &temp_from_fx);
+                        if (tmp) {
+                            for (unsigned i = 0; i < 9; i++) wrsf(tmp + 4u * i, out[i]);
+                            sun_rot = tmp;
+                            have_temp = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    uint32_t arg = sun_rot;
+    if ((have_temp || ptr_ok(arg)) && fx && fx->call_this)
+        fx->call_this(0x0043FA80u, light, 1, &arg);
+    if (have_temp) fme_phase6c_temp_free(sun_rot, temp_from_fx);
+    if (ptr_ok(sky)) {
+        uint32_t tes = rds32(0x011DEA10u);
+        uint32_t cell = ptr_ok(tes) ? rds32(tes + 0x34u) : 0;
+        if (ptr_ok(cell) && rds32(sky + 0xF8u) > 1) {
+            float north = fme_cell_north(cell);
+            if (isfinite(north)) {
+                float angle = -north;
+                uint32_t root = rds32(sky + 0x04u);
+                uint32_t weather = rds32(0x011DEDA4u);
+                fme_moon_zrot(root, angle);
+                fme_moon_zrot(weather, angle);
+            }
+        }
+    }
+}
+static void fme_rgb_to_hsv(float r, float g, float b, float *h, float *s, float *v) {
+    float mx = fmaxf(r, fmaxf(g, b)), mn = fminf(r, fminf(g, b));
+    float d = mx - mn;
+    *v = mx;
+    *s = mx > 0.0f ? d / mx : 0.0f;
+    if (d <= 0.0f) *h = 0.0f;
+    else if (mx == r) *h = (g - b) / d;
+    else if (mx == g) *h = 2.0f + (b - r) / d;
+    else *h = 4.0f + (r - g) / d;
+    *h *= 60.0f;
+    if (*h < 0.0f) *h += 360.0f;
+}
+static void fme_hsv_to_rgb(float h, float s, float v, float *r, float *g, float *b) {
+    if (!(s > 0.0f)) { *r = *g = *b = v; return; }
+    float hh = fmodf(h, 360.0f);
+    if (hh < 0.0f) hh += 360.0f;
+    float c = v * s;
+    float x = c * (1.0f - fabsf(fmodf(hh / 60.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    float rr = 0.0f, gg = 0.0f, bb = 0.0f;
+    int seg = (int)(hh / 60.0f);
+    switch (seg) {
+    case 0: rr = c; gg = x; break;
+    case 1: rr = x; gg = c; break;
+    case 2: gg = c; bb = x; break;
+    case 3: gg = x; bb = c; break;
+    case 4: rr = x; bb = c; break;
+    default: rr = c; bb = x; break;
+    }
+    *r = rr + m; *g = gg + m; *b = bb + m;
+}
+static float fme_moon_mesh_alpha(uint32_t mesh) {
+    if (!ptr_ok(mesh) || !fx || !fx->call_this) return 1.0f;
+    uint32_t slot = 3u;
+    uint32_t prop = fx->call_this(0x00A59D30u, mesh, 1, &slot);
+    if (!ptr_ok(prop) || rds32(prop + 0x1Cu) != 13u) return 1.0f;
+    float a = rdsf(prop + 0x6Cu);
+    return isfinite(a) ? a : 1.0f;
+}
+void fme_moonlight_color(uint32_t light, uint32_t color_ptr) {
+    if (!ptr_ok(light) || !ptr_ok(color_ptr)) return;
+    float r = rdsf(color_ptr), g = rdsf(color_ptr + 4u), b = rdsf(color_ptr + 8u);
+    if (!isfinite(r) || !isfinite(g) || !isfinite(b)) return;
+    uint32_t sky = rds32(0x011DEA20u);
+    if (ptr_ok(sky)) {
+        uint32_t moon = rds32(sky + 0x30u);
+        if (!ptr_ok(moon)) moon = rds32(sky + 0x34u);
+        if (ptr_ok(moon)) {
+            FmeMoonTimes t = fme_moon_times(sky);
+            float hour = rdsf(sky + 0xECu);
+            if (isfinite(hour)) {
+                float sunset_trans_end = fme_moon_trans_end(t.sunset_begin, t.sunset_end, t.transition);
+                float fade = 1.0f, moon_vis = 1.0f, alpha = 1.0f;
+                uint32_t mesh = 0;
+                if (hour >= sunset_trans_end || hour < t.sunrise_begin) {
+                    mesh = rds32(moon + 0x10u);
+                    if (hour > sunset_trans_end) fade = hour - sunset_trans_end;
+                    else fade = -(hour - t.sunrise_begin);
+                    moon_vis = fme_moon_phase_mult(fme_moon_phase(sky));
+                } else {
+                    uint32_t sun = rds32(sky + 0x28u);
+                    mesh = ptr_ok(sun) ? rds32(sun + 0x10u) : 0;
+                    if (hour >= t.sunset_begin && hour <= t.sunset_end)
+                        fade = -(hour - sunset_trans_end);
+                    else if (hour >= t.sunrise_begin && hour <= t.sunrise_end)
+                        fade = hour - t.sunrise_begin;
+                    else
+                        fade = 1.0f;
+                }
+                alpha = fme_moon_mesh_alpha(mesh);
+                float factor = fme_phase6c_clamp(fade, 0.0f, 1.0f) * moon_vis * alpha;
+                if (!isfinite(factor)) factor = 0.0f;
+                float h = 0.0f, s = 0.0f, v = 0.0f;
+                fme_rgb_to_hsv(r, g, b, &h, &s, &v);
+                v *= factor;
+                fme_hsv_to_rgb(h, s, v, &r, &g, &b);
+                if (!isfinite(r) || !isfinite(g) || !isfinite(b)) {
+                    r = rdsf(color_ptr); g = rdsf(color_ptr + 4u); b = rdsf(color_ptr + 8u);
+                }
+            }
+        }
+    }
+    int temp_from_fx = 0;
+    uint32_t tmp = fme_phase6c_temp(12u, &temp_from_fx);
+    if (!tmp) return;
+    wrsf(tmp, r);
+    wrsf(tmp + 4u, g);
+    wrsf(tmp + 8u, b);
+    uint32_t arg = tmp;
+    if (fx && fx->call_this) fx->call_this(0x004BC2E0u, light, 1, &arg);
+    fme_phase6c_temp_free(tmp, temp_from_fx);
+}
+static int fme_climate_reenter;
+void fme_climate_control_interior(uint32_t sky) {
+    if (fme_climate_reenter) return;
+    if (!ptr_ok(sky) || !rds32(sky + 0x10u)) return;
+    if (!fx || !fx->call_this) return;
+    fme_climate_reenter = 1;
+    fx->call_this(0x0063D1D0u, sky, 0, NULL);
+    fme_climate_reenter = 0;
+}
+float fme_cloud_upgrade_delta(uint32_t layer, float delta, float dt) {
+    if (layer >= 4u) return delta;
+    if (!isfinite(dt) || dt < 0.0f) dt = 0.0f;
+    if (dt > 0.25f) dt = 0.25f;
+    fme_cloud_phase[layer] += dt * fme_cloud_volatility * fme_cloud_sub_volatility[layer];
+    float mod = sinf(fme_cloud_phase[layer]) * fme_cloud_speed * 0.01f * fme_cloud_sub_speed[layer];
+    float mult = fme_phase6c_clamp(mod, -fme_cloud_max_speed, fme_cloud_max_speed);
+    float out = delta * mult;
+    return isfinite(out) ? out : delta;
+}
+void fme_diamove_frame(void) {
+    if (!fme_diamove) return;
+    if (fme_dia_turn_frames <= 0) {
+        fme_dia_frame_state = 0;
+        return;
+    }
+    if (fme_dia_frame_state < fme_dia_turn_frames) fme_dia_frame_state++;
+    (void)fme_dia_disable_spine_turn;
+}
+
+static void extra_cam_release(uint32_t obj) {
+    if (!ptr_ok(obj)) return;
+    uint32_t refs = rds32(obj + 4u);
+    if (!refs) return;
+    refs--;
+    wrs32(obj + 4u, refs);
+    if (refs) return;
+    uint32_t vt = rds32(obj);
+    uint32_t del = ptr_ok(vt) ? rds32(vt + 4u) : 0;
+    if (del && fx && fx->call_this) fx->call_this(del, obj, 0, NULL);
+}
+static uint32_t extra_cam_find_node(const FMECall *c, uint32_t pc, const char *name) {
+    uint32_t primary = 0;
+    if (pc == 0 && c->this_obj == player() && !rds8(c->this_obj + 0x64Au) &&
+        ptr_ok(rds32(c->this_obj + 0x694u)))
+        primary = rds32(c->this_obj + 0x694u);
+    else
+        primary = vnv_root(c->this_obj, pc);
+    if (!name || !*name) return primary;
+    uint32_t hit = nif_find_block(primary, name, 0);
+    if (hit) return hit;
+    if (pc == 0) {
+        uint32_t alt = nif_root(c->this_obj);
+        if (alt && alt != primary) hit = nif_find_block(alt, name, 0);
+    }
+    return hit;
+}
+static int c_attach_extra_camera(const FMECall *c, double *r) {
+    ARGS(4);
+    *r = 0;
+    if (!fme_extra_cameras || !a[0].s[0]) return 1;
+    int doAttach = a[1].u != 0;
+    if (doAttach) {
+        uint32_t pc = HAS(3) ? a[3].u : 0;
+        const char *node_name = HAS(2) ? a[2].s : "";
+        uint32_t targetNode = extra_cam_find_node(c, pc, node_name);
+        if (!ptr_ok(targetNode)) return 1;
+        uint32_t target_vt = rds32(targetNode);
+        if (!ptr_ok(target_vt) || rds32(target_vt + 12u) != 0x6815C0u) return 1;
+        if (!fx || !fx->call || !fx->call_this) return 1;
+        int slot = -1;
+        for (int i = 0; i < 16; i++)
+            if (extra_cams[i].name[0] && !strcasecmp(extra_cams[i].name, a[0].s)) {
+                slot = i;
+                break;
+            }
+        if (slot < 0) {
+            for (int i = 0; i < 16; i++)
+                if (!extra_cams[i].name[0] && !extra_cams[i].cam) {
+                    slot = i;
+                    break;
+                }
+            if (slot < 0) return 1;
+            snprintf(extra_cams[slot].name, sizeof extra_cams[slot].name, "%s", a[0].s);
+            extra_cams[slot].cam = 0;
+        }
+        uint32_t cam = extra_cams[slot].cam;
+        if (!cam) {
+            cam = fx->call(0x00A71430u, 0, NULL);
+            if (!ptr_ok(cam)) return 1;
+            extra_cams[slot].cam = cam;
+        }
+        wrs32(cam + 4u, 2u);
+        wrsf(cam + 0x60u, 0.0f);
+        wrsf(cam + 0xECu, 5.0f);
+        wrsf(cam + 0xF0u, 353840.0f);
+        wrsf(cam + 0xF8u, 1.0f);
+        wrsf(cam + 0xFCu, 70768.0f);
+        wrsf(cam + 0x110u, 1.0f);
+        if (rds32(cam + 0x18u) != targetNode) {
+            uint32_t attach = rds32(target_vt + 0x8Cu);
+            if (attach) fx->call_this(attach, targetNode, 2, (uint32_t[]){cam, 1u});
+        }
+        *r = 1;
+    } else {
+        for (int i = 0; i < 16; i++)
+            if (extra_cams[i].name[0] && !strcasecmp(extra_cams[i].name, a[0].s)) {
+                extra_cam_detach(extra_cams[i].cam);
+                memset(&extra_cams[i], 0, sizeof extra_cams[i]);
+                *r = 1;
+                break;
+            }
+    }
+    return 1;
+}
+static int c_project_extra_camera(const FMECall *c, double *r) {
+    ARGS(6);
+    *r = 0;
+    if (!fme_extra_cameras || in_extra_camera_render || menu_mode() || !a[0].s[0] || !a[1].s[0]) return 1;
+    uint32_t pixelSize = (HAS(3) ? (uint32_t)a[3].u : 256u) & 0xFF0u;
+    if (pixelSize < 16u || pixelSize > 1024u) return 1;
+    uint32_t cam = 0;
+    for (int i = 0; i < 16; i++) {
+        uint32_t c0 = extra_cams[i].cam;
+        if (extra_cams[i].name[0] && !strcasecmp(extra_cams[i].name, a[0].s) && ptr_ok(c0) &&
+            ptr_ok(rds32(c0 + 0x18u))) {
+            cam = c0;
+            break;
+        }
+    }
+    if (!cam) return 1;
+    uint32_t pTexture = 0;
+    if (a[1].s[0] == '*') {
+        uint32_t tile = ui_tile(a[1].s + 1);
+        uint32_t prop = ptr_ok(tile) ? rds32(tile + 0x40u) : 0;
+        if (ptr_ok(prop)) pTexture = prop + 0x60u;
+    } else {
+        uint32_t block = nif_find_block(vnv_root(c->this_obj, 2), a[1].s, 0);
+        if (!block) block = nif_find_block(vnv_root(c->this_obj, 1), a[1].s, 0);
+        if (!block) block = nif_find_block(nif_root(c->this_obj), a[1].s, 0);
+        uint32_t prop = ptr_ok(block) ? rds32(block + 0xA8u) : 0;
+        if (ptr_ok(prop)) {
+            uint8_t type = rds8(prop + 0x1Cu);
+            if (type == 8u) pTexture = rds32(prop + 0xACu);
+            else if (type == 0x15u) pTexture = prop + 0x60u;
+        }
+    }
+    if (!ptr_ok(pTexture)) return 1;
+    uint32_t d3dFormat = (a[1].s[0] != '*' && rds8(0x011F941Eu))
+                             ? 113u
+                             : ((a[1].s[0] == '*' && HAS(4) && (a[4].u & 1u)) ? 50u : 22u);
+    float fov = a[2].f;
+    if (!(fov >= 1.0f)) fov = 1.0f;
+    if (fov > 150.0f) fov = 150.0f;
+    if (rdsf(cam + 0x60u) != fov) {
+        wrsf(cam + 0x60u, fov);
+        float t = tanf(fov * (float)(M_PI / 360.0));
+        wrsf(cam + 0xDCu, -t);
+        wrsf(cam + 0xE0u, t);
+        wrsf(cam + 0xE4u, t);
+        wrsf(cam + 0xE8u, -t);
+        wrsf(cam + 0x110u, fov * 0.08f);
+    }
+    if (!fx || !fx->call || !fx->call_this) return 1;
+    uint32_t culler = extra_cam_culler ? extra_cam_culler : grt_culling_proc;
+    if (!ptr_ok(culler)) {
+        culler = gcalloc(1, 0x348u);
+        if (!culler) return 1;
+        uint32_t zero = 0;
+        fx->call_this(0x004A0EB0u, culler, 1, &zero);
+        uint32_t aa[3] = {0x63u, 1u, 0x2F7u};
+        uint32_t accum = fx->call_this(0x00B660D0u, culler + 0xC8u, 3, aa);
+        if (!ptr_ok(accum)) accum = culler + 0xC8u;
+        wrs32(accum + 4u, 2u);
+        wrs32(accum + 0x194u, rds32(0x011F91C8u));
+        wrs32(culler + 0xC4u, accum);
+        wrs32(culler + 0x90u, 3u);
+        extra_cam_culler = culler;
+        grt_culling_proc = culler;
+    }
+    uint32_t accum = rds32(culler + 0xC4u);
+    if (!ptr_ok(accum)) accum = culler + 0xC8u;
+    in_extra_camera_render = 1;
+    uint32_t mgr = rds32(0x011F91A8u);
+    uint32_t fetch_args[10] = {0u, pixelSize, pixelSize, d3dFormat, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint32_t rt = fx->call_this(0x00B6D170u, mgr, 10, fetch_args);
+    if (!ptr_ok(rt)) {
+        in_extra_camera_render = 0;
+        return 1;
+    }
+    wrs32(rt + 4u, rds32(rt + 4u) + 1u);
+    uint32_t start_args[2] = {7u, rds32(rt + 8u)};
+    fx->call(0x00B6B8D0u, 2, start_args);
+    uint32_t acc_args[3] = {cam, rds32(0x011F91C8u), culler};
+    fx->call(0x00B6BEE0u, 3, acc_args);
+    uint32_t render_args[2] = {cam, accum};
+    fx->call(0x00B6C0D0u, 2, render_args);
+    fx->call(0x00B6B790u, 0, NULL);
+    uint32_t newtex = rds32(rt + 0x30u);
+    uint32_t oldtex = rds32(pTexture);
+    if (oldtex != newtex) {
+        extra_cam_release(oldtex);
+        wrs32(pTexture, newtex);
+        if (ptr_ok(newtex)) wrs32(newtex + 4u, rds32(newtex + 4u) + 1u);
+    }
+    extra_cam_release(rt);
+    in_extra_camera_render = 0;
+    *r = 1;
+    return 1;
+}
 static int c_read_weapon_bit(const FMECall *c, double *r) {
     ARGS(2);
     uint32_t w = optional_base(c, a[1].u), i = a[0].u;
@@ -12258,6 +12914,8 @@ static const struct {
     {"AttachModel", 0, "3d010082828282828282828282828282828282828282", c_attach_model},
     {"SetMaterialPropertyValue", 0, "000102", c_material_value},
     {"SetTextureTransformKey", 0, "00010102", c_texture_key},
+    {"AttachExtraCamera", 0, "00018081", c_attach_extra_camera},
+    {"ProjectExtraCamera", 0, "000002818181", c_project_extra_camera},
     {"SetViewmodelClipDistance", 0, "02", c_clip_distance},
     {"EnableImprovedRecipeMenu", 0, "", c_improved_recipes},
     {"GetEditorID", 2, "bd", c_edid},
@@ -12771,6 +13429,8 @@ int fme_plugin_ret_type(uint16_t op) {
     return op < 0x8000 ? ret_of[op] : 0;
 }
 static const struct { const char *name, *alias; } plugin_aliases[] = {
+    {"AttachExtraCamera", "AttachCam"},
+    {"ProjectExtraCamera", "ProjCam"},
     {"SetJohnnyOnCrosshairEventHandler", "SetOnCrosshairEventHandler"},
     {"GetWeaponHasFlag", "WeaponHasFlag"},
     {"ApplyEasingAlt", "EaseAlt"},

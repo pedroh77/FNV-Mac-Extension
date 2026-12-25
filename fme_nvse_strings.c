@@ -577,6 +577,15 @@ double fme_plugin_version(const char *name) {
     int fme_shader_loader_active(void), fme_local_map_size(void);
     if (!strcasecmp(name, "Fallout Shader Loader")) return fme_shader_loader_active() ? 140 : -1;
     if (!strcasecmp(name, "HighResLocalMaps")) return fme_local_map_size() ? 12 : -1;
+    extern int fme_viewmodel_shading_fix, fme_high_res_water_fog, fme_high_res_screens;
+    extern int fme_moonlight_nvse, fme_climate_control, fme_cloud_upgrade, fme_diamove;
+    if (!strcasecmp(name, "ViewmodelShadingFix")) return fme_viewmodel_shading_fix ? 220 : -1;
+    if (!strcasecmp(name, "HighResWaterFog")) return fme_high_res_water_fog ? 11 : -1;
+    if (!strcasecmp(name, "MoonlightNVSE")) return fme_moonlight_nvse ? 210 : -1;
+    if (!strcasecmp(name, "HDPipboy")) return fme_high_res_screens ? 1 : -1;
+    if (!strcasecmp(name, "ClimateControl")) return fme_climate_control ? 1 : -1;
+    if (!strcasecmp(name, "CloudUpgrade")) return fme_cloud_upgrade ? 1 : -1;
+    if (!strcasecmp(name, "DiaMoveNVSE")) return fme_diamove ? 1 : -1;
 #endif
     return -1;
 }

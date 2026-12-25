@@ -499,8 +499,6 @@ static int c_plugin_stub(const FMECall *c, double *r);
 // secondary renderer. Calls still use the missing-command reporter, and
 // availability checks must not count these as native implementations.
 static const struct { const char *name; const char *params; } optional_effects[] = {
-    {"AttachExtraCamera", "00018081"},
-    {"ProjectExtraCamera", "000002818181"},
 };
 const char *fme_optional_signature(const char *name) {
     for (size_t i = 0; i < sizeof optional_effects / sizeof *optional_effects; i++)

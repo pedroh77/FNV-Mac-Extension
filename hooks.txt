@@ -584,3 +584,20 @@ bc9a0d { extern int fme_vp_particles; uint32_t fme_vpp_load_stages(uint32_t); if
 bc8d40 { extern int fme_vp_particles, fme_vpp_guard; void fme_vpp_setup_textures(uint32_t, uint32_t); if (fme_vp_particles && !fme_vpp_guard) { fme_vpp_setup_textures(R_ecx, rd32(R_esp + 4)); R_esp += 8; return; } }
 bc9a50 { extern int fme_vp_particles, fme_vpp_guard; void fme_vpp_update_constants(uint32_t, uint32_t); if (fme_vp_particles && !fme_vpp_guard) { fme_vpp_update_constants(R_ecx, rd32(R_esp + 4)); R_esp += 8; return; } }
 bc8d90 { extern int fme_vp_particles, fme_vpp_guard; void fme_vpp_post_render_setup(uint32_t, uint32_t); if (fme_vp_particles && !fme_vpp_guard) { fme_vpp_post_render_setup(R_ecx, rd32(R_esp + 4)); R_esp += 8; return; } }
+# Phase 6C: Viewmodel Shading Fix (eye lighting offset, player lights, Pip-Boy light skip, Pip-Boy culler frustum)
+b79019 { extern int fme_viewmodel_shading_fix; void fme_vm_eye_offset(uint32_t); if (fme_viewmodel_shading_fix) fme_vm_eye_offset(rd32(R_esp + 4)); }
+87513f { extern int fme_viewmodel_shading_fix; void fme_vm_offset_player_lights(void); if (fme_viewmodel_shading_fix) fme_vm_offset_player_lights(); }
+874f76 { extern int fme_viewmodel_shading_fix; if (fme_viewmodel_shading_fix) goto L_874f92; }
+87091f { extern int fme_viewmodel_shading_fix; void fme_vm_culler_frustum(uint32_t); if (fme_viewmodel_shading_fix) fme_vm_culler_frustum(rd32(R_esp)); }
+# Phase 6C: High Resolution Water Fog (RT width/height to framebuffer size)
+b6c66d { extern int fme_high_res_water_fog; void fme_water_fog_size(uint32_t, uint32_t); if (fme_high_res_water_fog) fme_water_fog_size(R_ecx, R_edx); }
+# Phase 6C: High Resolution Screens / HDPipboy (RT 49 and RT 48 width override)
+b6cd33 { uint32_t fme_high_res_screen_width(void); uint32_t w_ = fme_high_res_screen_width(); if (w_) wr32(R_ebp, w_); }
+b6ceca { uint32_t fme_high_res_screen_width(void); uint32_t w_ = fme_high_res_screen_width(); if (w_) wr32(R_ebp, w_); }
+# Phase 6C: MoonlightNVSE (night directional moon rotation, interior north-angle fix, HSV phase/fade color)
+6422ee { extern int fme_moonlight_nvse; void fme_moonlight_rot(uint32_t, uint32_t); if (fme_moonlight_nvse) { fme_moonlight_rot(R_ecx, rd32(R_esp)); R_esp += 4; goto L_6422f3; } }
+64232a { extern int fme_moonlight_nvse; void fme_moonlight_color(uint32_t, uint32_t); if (fme_moonlight_nvse) { fme_moonlight_color(R_ecx, rd32(R_esp)); R_esp += 4; goto L_64232f; } }
+# Phase 6C: Climate Control NVSE (keep weather scheduling/transitions advancing in interiors)
+63ad84 { extern int fme_climate_control; void fme_climate_control_interior(uint32_t); if (fme_climate_control) fme_climate_control_interior(R_ecx); }
+# Phase 6C: Cloud Upgrade (dynamic multi-layer cloud speed/volatility modulation)
+63439c { extern int fme_cloud_upgrade; float fme_cloud_upgrade_delta(uint32_t, float, float); if (fme_cloud_upgrade) wrf(R_esp + 4, fme_cloud_upgrade_delta(rd32(R_esp), rdf(R_esp + 4), rdf(R_ebp + 0xc))); }
