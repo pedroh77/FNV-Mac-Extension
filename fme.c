@@ -246,9 +246,10 @@ static int extract_args(const FMECall *call, FMEArg *out, int n) {
     // how many arguments the script gave: the compiled line starts with their count. The game's reader writes that
     // many, so it gets a buffer for each even when the command asked for fewer
     uint32_t start_off = call->opcode_offset_ptr ? rds32(call->opcode_offset_ptr) : 0;
-    int given = call->script_data && call->opcode_offset_ptr
-                    ? (int16_t)rds16(call->script_data + rds32(call->opcode_offset_ptr))
-                    : n;
+    uint16_t raw_n =
+        call->script_data && call->opcode_offset_ptr ? rds16(call->script_data + start_off) : (uint16_t)n;
+    int whole_expr = (call->script_data && call->opcode_offset_ptr && raw_n == 0xFFFF);
+    int given = whole_expr ? (int)rds8(call->script_data + start_off + 2) : (int)(int16_t)raw_n;
     int m = given > n ? (given > 26 ? 26 : given) : n;
     uint32_t buf = m ? gcalloc((uint32_t)m, 512) : 0;
     // A script-variable parameter (type 0x2d, NVSE's: the command gets the variable itself, to write to) is not something
@@ -315,9 +316,24 @@ static int extract_args(const FMECall *call, FMEArg *out, int n) {
     for (int i = 0; i < n && ok; i++)
         out[i].d = out[i].f;
     if (ok && call->script_data && call->opcode_offset_ptr && call->params) {
-        uint32_t p = call->script_data + start_off + 2;
+        uint32_t p = call->script_data + start_off + (whole_expr ? 3u : 2u);
         for (int i = 0; i < n && i < given; i++) {
             uint32_t t = rds32(call->params + 12 * i + 4);
+            if (whole_expr) {
+                uint16_t elen = rds16(p);
+                if (elen < 2) break;
+                if (t == 0x2d) {
+                    extern uint32_t fme_var_args[32];
+                    out[i].u = i < 32 ? fme_var_args[i] : 0;
+                } else if (t == FME_PARAM_FLOAT) {
+                    extern double fme_num_args[32];
+                    extern uint8_t fme_num_args_set[32];
+                    if (i < 32 && fme_num_args_set[i] && (float)fme_num_args[i] == out[i].f)
+                        out[i].d = fme_num_args[i];
+                }
+                p += elen;
+                continue;
+            }
             if (t == FME_PARAM_STRING) {
                 p += 2u + rds16(p);
                 continue;

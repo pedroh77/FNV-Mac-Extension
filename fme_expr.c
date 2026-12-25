@@ -441,16 +441,26 @@ static uint8_t null_arg[32];    // expression arguments that gave no form, by ar
 static uint32_t null_pos[32];
 static uint16_t null_idx[32][3];   // where its reference index is in the expanded arguments; the stand-ins' indexes
 static uint32_t expand_args(Ctx *x, uint32_t params, uint32_t args_off, TempRefs *added, uint32_t *end) {
-    int16_t n;
-    memcpy(&n, x->d + args_off, 2);
-    uint32_t off = args_off + 2;
-    int any = 0;
+    uint16_t raw_n;
+    memcpy(&raw_n, x->d + args_off, 2);
+    int whole_expr = (raw_n == 0xFFFF);
+    int16_t n = whole_expr ? (int16_t)x->d[args_off + 2] : (int16_t)raw_n;
+    uint32_t off = args_off + (whole_expr ? 3u : 2u);
+    int any = whole_expr;
     uint32_t sizes[32];
     if (n < 0 || n > 32 || !params) return 0;
     for (int i = 0; i < n; i++) {
-        int z = arg_size(x, params, i, off);
-        if (z < 0) return 0;
-        if (x->d[off] == 0xFF && x->d[off + 1] == 0xFF) any = 1;
+        int z;
+        if (whole_expr) {
+            uint16_t l;
+            memcpy(&l, x->d + off, 2);
+            if (l < 2) return 0;
+            z = (int)l;
+        } else {
+            z = arg_size(x, params, i, off);
+            if (z < 0) return 0;
+            if (x->d[off] == 0xFF && x->d[off + 1] == 0xFF) any = 1;
+        }
         sizes[i] = (uint32_t)z;
         off += (uint32_t)z;
     }
@@ -462,17 +472,17 @@ static uint32_t expand_args(Ctx *x, uint32_t params, uint32_t args_off, TempRefs
     memset(null_arg, 0, sizeof null_arg);
     uint8_t *w = gp(out);
     memcpy(w, &n, 2);
-    off = args_off + 2;
+    off = args_off + (whole_expr ? 3u : 2u);
     for (int i = 0; i < n; i++) {
         const uint8_t *p = x->d + off;
         uint32_t t = rds32(params + 12 * (uint32_t)i + 4);
-        if (!(p[0] == 0xFF && p[1] == 0xFF)) {
+        if (!whole_expr && !(p[0] == 0xFF && p[1] == 0xFF)) {
             memcpy(w + o, p, sizes[i]);
             o += sizes[i];
             off += sizes[i];
             continue;
         }
-        uint32_t e_off = off + 2;
+        uint32_t e_off = whole_expr ? off : (off + 2u);
         EV v = eval_at(x, &e_off, t == 0x2d);
         off += sizes[i];   // a script variable parameter wants the variable itself
         if (i < 32) fme_form_args[i] = v.t == T_FORM ? v.form : 0;
@@ -5212,7 +5222,14 @@ int fme_parse_params(CPU *c) {
              script = rds32(sp + 0x18);
     if (!params || data < 0x10000 || offp < 0x10000 || script < 0x10000 || !fx) return 0;
     uint32_t off = rds32(offp);
-    int16_t n = (int16_t)rds16(data + off);
+    uint16_t raw_n = rds16(data + off);
+    int whole_expr = (raw_n == 0xFFFF);
+    int n = whole_expr ? (int)rds8(data + off + 2) : (int)(int16_t)raw_n;
+    if (whole_expr && n == 0) {
+        wrs32(offp, off + 3);
+        c->eax = 1;
+        return 1;
+    }
     if (n <= 0 || n > 32) return 0;
     // quick look: a marker can only be there if the bytes FF FF occur in the arguments at all
     FMECall call = {params, data, rds32(sp + 0x10), rds32(sp + 0x14), script, rds32(sp + 0x1c), offp, 0, c};
