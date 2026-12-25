@@ -6008,7 +6008,7 @@ static uint32_t ni_children_data(uint32_t node, uint32_t *count) {   // a NiNode
 }
 // the block by name, depth first. depth and the child count are capped: a malformed graph can never run away
 static uint32_t nif_find_block(uint32_t node, const char *name, int depth) {
-    if (!ptr_ok(node) || depth > 24 || !name || !name[0]) return 0;
+    if (!ptr_ok(node) || depth > 64 || !name || !name[0]) return 0;
     if (ni_name_is(node, name)) return node;
     uint32_t count = 0, data = ni_children_data(node, &count);
     if (!data) return 0;
@@ -11214,14 +11214,15 @@ static unsigned nnodes;
 static void vnv_nodes_reset(void) {
     for (unsigned i = 0; i < nnodes; i++) nodes[i].applied = 0;
 }
-static uint32_t model_tree(uint32_t f) {
+static uint32_t model_tree_load(uint32_t f, uint32_t skip_ref) {
     if (!ptr_ok(f)) return 0;
     if (FORM_TYPE(f) >= 58 && FORM_TYPE(f) <= 64) return nif_root(f);
     uint32_t m = fme_component(f, "TESModel"), loader = rds32(0x11c3b3c);
     uint32_t path = m ? rds32(m + 4) : 0;
     if (!path || !loader) return 0;
-    return fx->call_this(0x447080, loader, 6, (uint32_t[]){path, 0, 1, 0, 0, 1});
+    return fx->call_this(0x447080, loader, 6, (uint32_t[]){path, 0, 1, 0, 0, skip_ref});
 }
+static uint32_t model_tree(uint32_t f) { return model_tree_load(f, 1u); }
 static int insert_node(NodeRequest *req, uint32_t root) {
     if (!ptr_ok(root)) return 0;
     int above = req->name[0] == '^';
@@ -11606,30 +11607,78 @@ static int c_rename_block(const FMECall *c, double *r) {
     }
     return 1;
 }
+static uint32_t ni_clone(uint32_t obj) {
+    if (!ptr_ok(obj) || !fx || !fx->call_this) return 0;
+    uint32_t cp = gcalloc(1, 0x40u);
+    if (!cp) return 0;
+    uint32_t one = 0x3F800000u;
+    fx->call_this(0x004AD050u, cp, 1, &one);
+    uint32_t cloned = fx->call_this(0x00A5D2C0u, obj, 1, &cp);
+    fx->call_this(0x004AD270u, cp, 0, NULL);
+    gfree(cp);
+    return ptr_ok(cloned) ? cloned : 0;
+}
+static void attach_push_root(uint32_t *roots, int *n, int cap, uint32_t r) {
+    if (!ptr_ok(r) || *n >= cap) return;
+    for (int i = 0; i < *n; i++) if (roots[i] == r) return;
+    roots[(*n)++] = r;
+}
 static int c_attach_model(const FMECall *c, double *r) {
     ARGS(22);
-    uint32_t root = a[0].u == player() ? vnv_root(a[0].u,2) : model_tree(a[0].u);
     uint32_t loader = rds32(0x11c3b3c);
-    if (!root || !loader) return 1;
+    if (!loader) return 1;
     char spec[512];
-    fme_format(spec,sizeof spec,a[2].s,a+3,given_args(a,22)-3);
-    char *path = strchr(spec,'|');
-    if (path) { *path++ = 0; root = nif_find_block(root,spec,0); }
-    else path = spec;
-    if (!root || !*path || strstr(path,"..") || !fx->call_this(rds32(rds32(root)+12),root,0,NULL)) return 1;
+    fme_format(spec, sizeof spec, a[2].s, a + 3, given_args(a, 22) - 3);
+    char *path = strchr(spec, '|');
+    const char *node_name = NULL;
+    if (path) { *path++ = 0; node_name = spec; } else path = spec;
+    if (!*path || strstr(path, "..")) return 1;
+    uint32_t roots[10];
+    int nroots = 0;
+    if (a[0].u == player()) attach_push_root(roots, &nroots, 10, vnv_root(a[0].u, 2));
+    else if (form_kind(a[0].u, 40)) {
+        attach_push_root(roots, &nroots, 10, model_tree_load(a[0].u, 0u));
+        for (unsigned i = 0; i < 8; i++) {
+            uint32_t st = rds32(a[0].u + 0x250u + 4u * i);
+            if (form_kind(st, 0x20)) attach_push_root(roots, &nroots, 10, model_tree_load(st, 0u));
+        }
+    } else attach_push_root(roots, &nroots, 10, model_tree_load(a[0].u, 0u));
+    if (!nroots) return 1;
     uint32_t g = gstrdup(path);
-    uint32_t model = fx->call_this(0x447080,loader,6,(uint32_t[]){g,0,1,0,0,1});
+    uint32_t model = fx->call_this(0x447080, loader, 6, (uint32_t[]){g, 0, 1, 0, 0, 0});
     gfree(g);
-    if (!model || model == root) return 1;
-    uint32_t parent = rds32(model+0x18);
-    if (a[1].u & 1) {
-        if (parent) return 1;
-        for (uint32_t t=root; t; t=rds32(t+0x18)) if (t == model) return 1;
-        fx->call_this(rds32(rds32(root)+0xdc),root,2,(uint32_t[]){model,1});
-    } else if (parent == root) fx->call_this(rds32(rds32(root)+0xe8),root,1,&model);
-    else return 1;
-    nif_update(root);
-    *r = 1;
+    if (!ptr_ok(model)) return 1;
+    uint32_t mname_ptr = rds32(model + 8u);
+    const char *mname = ptr_ok(mname_ptr) ? (const char *)gp(mname_ptr) : NULL;
+    int ok = 0;
+    for (int ri = 0; ri < nroots; ri++) {
+        uint32_t root = roots[ri];
+        if (node_name && *node_name) root = nif_find_block(root, node_name, 0);
+        if (!ptr_ok(root) || root == model) continue;
+        uint32_t rvt = rds32(root);
+        if (!ptr_ok(rvt) || !fx->call_this(rds32(rvt + 12u), root, 0, NULL)) continue;
+        if (a[1].u & 1) {
+            if (mname && *mname && nif_find_block(root, mname, 0)) { ok = 1; continue; }
+            uint32_t child = ni_clone(model);
+            if (!child && !rds32(model + 0x18u)) child = model;
+            if (!ptr_ok(child) || child == root || rds32(child + 0x18u)) continue;
+            int cyc = 0;
+            for (uint32_t t = root; ptr_ok(t); t = rds32(t + 0x18u))
+                if (t == child) { cyc = 1; break; }
+            if (cyc) continue;
+            fx->call_this(rds32(rvt + 0xdcu), root, 2, (uint32_t[]){child, 1u});
+            nif_update(root);
+            ok = 1;
+        } else {
+            uint32_t child = (rds32(model + 0x18u) == root) ? model : (mname && *mname ? nif_find_block(root, mname, 0) : 0);
+            if (ptr_ok(child) && rds32(child + 0x18u) == root) {
+                fx->call_this(rds32(rvt + 0xe8u), root, 1, &child);
+                nif_update(root);
+                ok = 1;
+            }
+        }
+    }
+    *r = ok;
     return 1;
 }
 static uint32_t optics_shape(const FMECall *c,const char *name) {
@@ -12134,8 +12183,11 @@ static int c_attach_extra_camera(const FMECall *c, double *r) {
         wrsf(cam + 0xFCu, 70768.0f);
         wrsf(cam + 0x110u, 1.0f);
         if (rds32(cam + 0x18u) != targetNode) {
-            uint32_t attach = rds32(target_vt + 0x8Cu);
-            if (attach) fx->call_this(attach, targetNode, 2, (uint32_t[]){cam, 1u});
+            uint32_t attach = rds32(target_vt + 0xDCu);
+            if (attach) {
+                fx->call_this(attach, targetNode, 2, (uint32_t[]){cam, 1u});
+                nif_update(targetNode);
+            }
         }
         *r = 1;
     } else {
