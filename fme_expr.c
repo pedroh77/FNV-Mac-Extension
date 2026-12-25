@@ -579,8 +579,11 @@ static EV run_command(Ctx *x, uint16_t op, uint32_t args_off, uint32_t this_obj)
     int rt = op >= 0x1400 ? fme_nvse_ret_type(op) : returns_form(op);
     if (rt == 1) return ev_form(id);
     if (rt == 2) {
-        const char *s = fme_str_get((uint32_t)r);
-        return ev_str(s ? s : "");
+        uint32_t sid = (uint32_t)r;
+        const char *s = fme_str_get(sid);
+        EV e = ev_str(s ? s : "");
+        if (sid) fme_str_free(sid);   // the command returned a fresh store ID; the expression owns only its copy
+        return e;
     }
     if (rt == 3) return ev_arr((uint32_t)r);
     return ev_num(r);

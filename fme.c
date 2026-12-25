@@ -477,7 +477,25 @@ static const FMEInterface api = {
     api_call_this, gmalloc,    gfree,           api_lookup_form,  api_console_print, flog,    api_is_console,
 };
 
+#ifdef TEST_VNV
+static const FMEInterface *test_api;
+void fme_test_set_api(const FMEInterface *a) { test_api = a; }
+void fme_test_set_command(uint16_t op, uint32_t name, uint16_t nparams, uint32_t params, uint32_t exec) {
+    if (op < 0x1000 || op >= 0x1000 + FME_COUNT) return;
+    ready = 1;
+    uint32_t e = entry(op);
+    memset(gp(e), 0, FME_ENTRY);
+    wrs32(e + E_NAME, name);
+    wrs32(e + E_OPCODE, op);
+    wrs16(e + E_NPARAMS, nparams);
+    wrs32(e + E_PARAMS, params);
+    wrs32(e + E_EXEC, exec);
+}
+#endif
 const FMEInterface *fme_api(void) {
+#ifdef TEST_VNV
+    if (test_api) return test_api;
+#endif
     return &api;
 }
 int fme_command_entry(uint16_t op, uint32_t *params,
